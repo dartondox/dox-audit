@@ -124,14 +124,33 @@ class AuditApp {
     return null;
   }
 
-  /// The files that can have [name], with [near] first. A private name is
-  /// only in its own file.
+  /// The files that can have [name]: first [near] and the other parts of its
+  /// library, then its imports, then the rest. A private name is only in its
+  /// own library.
   Iterable<DartSource> _nearFirst(DartSource? near, String name) sync* {
     if (near != null) {
       yield near;
+      String library = near.libraryPath;
+      for (DartSource source in sources) {
+        if (source.libraryPath == library) yield source;
+      }
       if (name.startsWith('_')) return;
+      Set<String> imports = source(library)?.imports ?? near.imports;
+      for (DartSource source in sources) {
+        if (imports.contains(source.path)) yield source;
+      }
     }
     yield* sources;
+  }
+
+  /// True when a route of the code names a method of a controller, so
+  /// dox_builder writes `openapi.g.dart` for the app.
+  bool get routesController {
+    _ControllerVisitor visitor = _ControllerVisitor(this);
+    for (DartSource source in sources) {
+      source.unit.accept(visitor);
+    }
+    return visitor.found;
   }
 
   /// The file that has [node].
@@ -197,6 +216,77 @@ class _FallbackVisitor extends RecursiveAstVisitor<void> {
       }
     }
     super.visitMethodInvocation(node);
+  }
+}
+
+/// Looks for the routes that dox_builder reads: `(PostController c) =>
+/// c.store`, `controller.store` and `Route.resource('posts', PostController)`.
+class _ControllerVisitor extends RecursiveAstVisitor<void> {
+  _ControllerVisitor(this.app);
+
+  final AuditApp app;
+  bool found = false;
+
+  @override
+  void visitAnnotation(Annotation node) {
+    if (node.name.name == 'DoxController') found = true;
+    super.visitAnnotation(node);
+  }
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    super.visitMethodInvocation(node);
+    Expression? target = node.target;
+    String? type = switch (target) {
+      SimpleIdentifier() => target.name,
+      PrefixedIdentifier() => target.identifier.name,
+      _ => null,
+    };
+    List<Expression> arguments = node.argumentList.arguments
+        .whereType<Expression>()
+        .toList();
+    if (type != 'Route' || arguments.length < 2) return;
+    Expression handler = arguments[1].unParenthesized;
+    if (node.methodName.name == 'resource') {
+      String name = handler.toSource().split('(').first.split('.').last;
+      if (_hasMethod(name, null)) found = true;
+      return;
+    }
+    if (handler is ListLiteral) {
+      CollectionElement? last = handler.elements.lastOrNull;
+      if (last is! Expression) return;
+      handler = last.unParenthesized;
+    }
+    if (handler is FunctionExpression) {
+      FunctionBody body = handler.body;
+      if (body is! ExpressionFunctionBody) return;
+      handler = body.expression.unParenthesized;
+    }
+    String? method = switch (handler) {
+      PrefixedIdentifier() => handler.identifier.name,
+      PropertyAccess() => handler.propertyName.name,
+      _ => null,
+    };
+    if (method != null && _hasMethod(null, method)) found = true;
+  }
+
+  /// True when the class [type], or any class for null, has the method
+  /// [name], or any method for null.
+  bool _hasMethod(String? type, String? name) {
+    for (DartSource source in app.sources) {
+      for (ClassDeclaration item in source.classes) {
+        if (type != null && item.namePart.typeName.lexeme != type) continue;
+        for (ClassMember member in item.body.members) {
+          if (member is MethodDeclaration &&
+              !member.isStatic &&
+              !member.isGetter &&
+              (name == null || member.name.lexeme == name)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 }
 

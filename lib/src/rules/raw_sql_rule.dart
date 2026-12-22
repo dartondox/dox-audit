@@ -151,13 +151,18 @@ class _SqlText {
   /// true when a value that is not a constant is in the text
   bool hasValue = false;
 
-  final Set<String> _seen = <String>{};
+  /// what was read, so that a loop in the code ends
+  final Set<Object> _seen = <Object>{};
 
-  /// parameter of a function that is read now => the list of its values
-  Map<String, Expression> _items = <String, Expression>{};
+  /// parameter of the function in `names.map((n) => ...)` => the list
+  final Map<FormalParameter, Expression> _lists =
+      <FormalParameter, Expression>{};
 
-  /// the names of the index in `List.generate`
-  final Set<String> _numbers = <String>{};
+  /// the index in `List.generate`
+  final Set<FormalParameter> _numbers = <FormalParameter>{};
+
+  /// true while a list is read that `join` makes into one text
+  bool _isJoined = false;
 
   /// true for `req.input('a')`, `req.body['a']` and what comes from them
   static bool _isInput(Expression? value) {
@@ -251,16 +256,15 @@ class _SqlText {
           add(item.expression, isPart: isPart);
         }
       case SimpleIdentifier():
-        _addVariable(value.name, isPart);
+        _addVariable(value, value.name, isPart);
       case PrefixedIdentifier() || PropertyAccess()
-          when _addConstant(value.toSource(), isPart):
+          when _addConstant(value, isPart):
         break;
       case PropertyAccess(target: ThisExpression()):
-        _addVariable(value.propertyName.name, isPart);
+        _addVariable(value, value.propertyName.name, isPart);
       case ListLiteral():
-        // the parts of a text, for `join`
         for (CollectionElement item in value.elements) {
-          _addElement(item, true);
+          _addElement(item, isPart);
         }
       case SetOrMapLiteral():
         for (CollectionElement item in value.elements) {
@@ -272,12 +276,27 @@ class _SqlText {
         add(value.target, isPart: isPart);
         for (Expression section in value.cascadeSections) {
           _writes(section).forEach(_addPart);
+          for (Expression item in _itemsOf(section)) {
+            _addItem(item, isPart);
+          }
         }
       case MethodInvocation() when value.methodName.name == 'StringBuffer':
         value.argumentList.arguments.whereType<Expression>().forEach(_addPart);
       case MethodInvocation(:Expression target)
           when _keeps.contains(value.methodName.name):
+        bool before = _isJoined;
+        if (value.methodName.name == 'join') _isJoined = true;
         add(target, isPart: isPart);
+        _isJoined = before;
+        for (Argument argument in value.argumentList.arguments) {
+          // `firstWhere(..., orElse: () => value)`
+          if (argument is! NamedArgument) continue;
+          Expression other = argument.argumentExpression;
+          if (other is! FunctionExpression) continue;
+          for (Expression item in DartSource.returnsOf(other.body)) {
+            _addItem(item, isPart);
+          }
+        }
         if (value.methodName.name.startsWith('replace')) {
           value.argumentList.arguments
               .skip(1)
@@ -288,7 +307,7 @@ class _SqlText {
           when const <String>{'int', 'double', 'num'}.contains(name):
         // a number can not change the SQL
         break;
-      case MethodInvocation() when _addBuilt(value):
+      case MethodInvocation() when _addBuilt(value, isPart):
         break;
       case IndexExpression(:Expression target) when !_isInput(target):
         // a value of a fixed map is fixed
@@ -312,12 +331,20 @@ class _SqlText {
 
   void _addPart(Expression value) => add(value, isPart: true);
 
+  /// Reads an item of a list. It is a part of the text only after `join`.
+  void _addItem(Expression value, bool isPart) {
+    bool before = _isJoined;
+    _isJoined = false;
+    add(value, isPart: isPart || before);
+    _isJoined = before;
+  }
+
   void _addElement(CollectionElement item, bool isPart) {
     switch (item) {
       case Expression():
-        add(item, isPart: isPart);
+        _addItem(item, isPart);
       case MapLiteralEntry():
-        add(item.value, isPart: isPart);
+        _addItem(item.value, isPart);
       case IfElement():
         _addElement(item.thenElement, isPart);
         CollectionElement? other = item.elseElement;
@@ -334,7 +361,7 @@ class _SqlText {
   /// Reads the function of `names.map((n) => ...)`, `reduce`, `fold` and
   /// `List.generate`, and
   /// the text of `List.filled`. Gives false for another call.
-  bool _addBuilt(MethodInvocation call) {
+  bool _addBuilt(MethodInvocation call, bool isPart) {
     String name = call.methodName.name;
     Expression? target = call.target;
     bool isList = target is SimpleIdentifier && target.name == 'List';
@@ -342,68 +369,76 @@ class _SqlText {
         !const <String>{'map', 'expand', 'reduce', 'fold'}.contains(name)) {
       return false;
     }
+    // these make one text from the list
+    bool isText = name == 'reduce' || name == 'fold';
     Argument? last = call.argumentList.arguments.lastOrNull;
     if (last is! FunctionExpression) {
-      if (last is Expression) _addPart(last);
+      if (last is Expression) _addItem(last, isPart || isText);
       return true;
-    }
-    if (isList) {
-      // the index is a number
-      String? index = last.parameters?.parameters.firstOrNull?.name?.lexeme;
-      if (index != null) _numbers.add(index);
     }
     if (name == 'fold') {
       Argument start = call.argumentList.arguments.first;
       if (start is Expression) _addPart(start);
     }
-    // a parameter of the function is a value of the list
-    Map<String, Expression> before = Map<String, Expression>.of(_items);
-    if (!isList && target != null) {
-      for (FormalParameter parameter
-          in last.parameters?.parameters ?? const <FormalParameter>[]) {
-        String? item = parameter.name?.lexeme;
-        if (item != null) _items[item] = target;
+    for (FormalParameter parameter
+        in last.parameters?.parameters ?? const <FormalParameter>[]) {
+      if (isList) {
+        // the index is a number
+        _numbers.add(parameter);
+      } else if (target != null) {
+        _lists[parameter] = target;
       }
     }
-    DartSource.returnsOf(last.body).forEach(_addPart);
-    _items = before;
+    for (Expression value in DartSource.returnsOf(last.body)) {
+      _addItem(value, isPart || isText);
+    }
     return true;
   }
 
-  /// What `buffer.write(x)` or `list.add(x)` puts in the text.
+  /// What `buffer.write(x)` puts in the text.
   static Iterable<Expression> _writes(Expression call) {
-    if (call is MethodInvocation &&
-        const <String>{'insert', 'insertAll'}.contains(call.methodName.name)) {
-      return call.argumentList.arguments.skip(1).whereType<Expression>();
-    }
-    if (call is! MethodInvocation ||
-        !const <String>{
-          'write',
-          'writeln',
-          'writeAll',
-          'add',
-          'addAll',
-        }.contains(call.methodName.name)) {
+    return _argumentOf(call, const <String>{'write', 'writeln', 'writeAll'});
+  }
+
+  /// What `list.add(x)` puts in the list.
+  static Iterable<Expression> _itemsOf(Expression call) {
+    return _argumentOf(call, const <String>{
+      'add',
+      'addAll',
+      'insert',
+      'insertAll',
+    });
+  }
+
+  static Iterable<Expression> _argumentOf(Expression call, Set<String> names) {
+    if (call is! MethodInvocation || !names.contains(call.methodName.name)) {
       return const <Expression>[];
     }
-    return call.argumentList.arguments.take(1).whereType<Expression>();
+    // the first argument of `insert` is the index
+    int skip = call.methodName.name.startsWith('insert') ? 1 : 0;
+    return call.argumentList.arguments
+        .skip(skip)
+        .take(1)
+        .whereType<Expression>();
   }
 
   /// Reads `Class.name`, `prefix.name`, `prefix.Class.name` or
   /// `Enum.value.name`. Gives false when it is not a fixed value.
-  bool _addConstant(String source, bool isPart) {
-    List<String> names = source.split('.');
+  bool _addConstant(Expression value, bool isPart) {
+    List<String> names = value.toSource().split('.');
     if (names.length == 3 &&
         names.last == 'name' &&
         constants.containsKey('${names.first}.values')) {
       return true;
     }
-    if (names.length > 1 && _isImportPrefix(names.first)) names.removeAt(0);
+    if (names.length > 1 && _isImportPrefix(value, names.first)) {
+      names.removeAt(0);
+    }
     return names.length < 3 && _addFixed(constants[names.join('.')], isPart);
   }
 
-  bool _isImportPrefix(String name) {
-    for (Directive directive in (call.root as CompilationUnit).directives) {
+  bool _isImportPrefix(AstNode at, String name) {
+    for (Directive directive in (at.root as CompilationUnit).directives) {
       if (directive is ImportDirective && directive.prefix?.name == name) {
         return true;
       }
@@ -416,7 +451,7 @@ class _SqlText {
         in fixed ?? const <VariableDeclaration>[]) {
       bool before = hasValue;
       // it has its own names
-      if (!_seen.add('$variable ${variable.offset} $isPart')) continue;
+      if (!_seen.add((variable, isPart, _isJoined))) continue;
       add(variable.initializer!, isPart: isPart);
       if (variable.isConst) hasValue = before;
     }
@@ -439,10 +474,10 @@ class _SqlText {
   }
 
   /// Reads a final field with a value, or a getter with a fixed text, of the
-  /// class of the call or its parents. Gives null when there is no such
+  /// class that has [at] in it, or of its parents. Gives null when there is no such
   /// member, and false when its value is not known.
-  bool? _addMember(String name, bool isPart) {
-    AstNode? type = call;
+  bool? _addMember(AstNode at, String name, bool isPart) {
+    AstNode? type = at;
     while (type != null && DartSource.membersOf(type) == null) {
       type = type.parent;
     }
@@ -481,26 +516,38 @@ class _SqlText {
     return null;
   }
 
-  void _addVariable(String name, bool isPart) {
-    if (_numbers.contains(name)) return;
-    // without the name, because the list can have the same name
-    Expression? list = _items.remove(name);
-    if (list != null) {
-      add(list, isPart: isPart);
-      _items[name] = list;
-      return;
+  /// The parameter [name] of a function that has [at] in it.
+  static FormalParameter? _parameterOf(AstNode at, String name) {
+    for (AstNode? node = at; node != null; node = node.parent) {
+      if (node is! FunctionExpression) continue;
+      for (FormalParameter parameter
+          in node.parameters?.parameters ?? const <FormalParameter>[]) {
+        if (parameter.name?.lexeme == name) return parameter;
+      }
     }
-    // the same variable can be the whole text and a part of it
-    if (!_seen.add('$name $isPart')) return;
+    return null;
+  }
+
+  /// Reads the variable [name] at the place [at], or the field for
+  /// `this.name`.
+  void _addVariable(Expression at, String name, bool isPart) {
+    bool isField = at is PropertyAccess;
+    FormalParameter? parameter = isField ? null : _parameterOf(at, name);
+    if (_numbers.contains(parameter)) return;
     // the outermost function also has the variables that a closure uses
     AstNode? function;
-    for (AstNode? node = call; node != null; node = node.parent) {
+    for (AstNode? node = at; node != null; node = node.parent) {
       if (node is FunctionBody) function = node.parent;
     }
-    _ValueVisitor values = _ValueVisitor(name, call);
+    // the same variable can be the whole text and a part of it
+    Object place = parameter ?? function ?? at.root;
+    if (!_seen.add((name, place, isField, isPart, _isJoined))) return;
+    Expression? list = _lists[parameter];
+    if (list != null) return add(list, isPart: isPart);
+    _ValueVisitor values = _ValueVisitor(name, at);
     function?.accept(values);
     if (values.isEmpty) {
-      bool? member = _addMember(name, isPart);
+      bool? member = _addMember(at, name, isPart);
       if (member ?? false) return;
       // not a name of the function or the class
       if (member == null && _addFixed(constants[name], isPart)) return;
@@ -510,67 +557,80 @@ class _SqlText {
     for (Expression value in values.values) {
       add(value, isPart: isPart);
     }
-    for (Expression value in values.added) {
-      add(value, isPart: true);
+    for (Expression value in values.items) {
+      _addItem(value, isPart);
     }
+    values.added.forEach(_addPart);
   }
 }
 
 /// the values that a function gives to a local variable
 class _ValueVisitor extends RecursiveAstVisitor<void> {
-  _ValueVisitor(this.name, this.call);
+  _ValueVisitor(this.name, this.at) : isField = at is PropertyAccess;
 
   final String name;
 
-  /// the call that gets the SQL
-  final AstNode call;
+  /// the place that reads the variable
+  final AstNode at;
+
+  /// true for `this.name`, which is never a variable of the function
+  final bool isField;
   final List<Expression> values = <Expression>[];
 
   /// from `sql += value`
   final List<Expression> added = <Expression>[];
 
+  /// from `list.add(value)`
+  final List<Expression> items = <Expression>[];
+
   /// true for a parameter or a pattern
   bool isUnknown = false;
 
-  bool get isEmpty => values.isEmpty && added.isEmpty && !isUnknown;
+  bool get isEmpty {
+    return values.isEmpty && added.isEmpty && items.isEmpty && !isUnknown;
+  }
 
   @override
   void visitRegularFormalParameter(RegularFormalParameter node) {
-    // a closure that does not have the call in it has its own names
+    // the names of a closure are only for the code in it
     FunctionExpression? function = node
         .thisOrAncestorOfType<FunctionExpression>();
     bool isOther =
         function != null &&
-        (call.offset < function.offset || call.end > function.end);
-    if (node.name?.lexeme == name && !isOther) isUnknown = true;
+        (at.offset < function.offset || at.end > function.end);
+    if (node.name?.lexeme == name && !isOther && !isField) isUnknown = true;
     super.visitRegularFormalParameter(node);
   }
 
   /// the variable of a loop has the values of the list
   @override
   void visitForEachPartsWithDeclaration(ForEachPartsWithDeclaration node) {
-    if (node.loopVariable.name.lexeme == name) values.add(node.iterable);
+    if (node.loopVariable.name.lexeme == name && !isField) {
+      values.add(node.iterable);
+    }
     super.visitForEachPartsWithDeclaration(node);
   }
 
   @override
   void visitDeclaredVariablePattern(DeclaredVariablePattern node) {
-    if (node.name.lexeme == name) isUnknown = true;
+    if (node.name.lexeme == name && !isField) isUnknown = true;
     super.visitDeclaredVariablePattern(node);
   }
 
   @override
   void visitVariableDeclaration(VariableDeclaration node) {
     Expression? value = node.initializer;
-    if (node.name.lexeme == name && value != null) values.add(value);
+    if (node.name.lexeme == name && value != null && !isField) {
+      values.add(value);
+    }
     super.visitVariableDeclaration(node);
   }
 
   @override
   void visitMethodInvocation(MethodInvocation node) {
-    Expression? target = node.realTarget;
-    if (target is SimpleIdentifier && target.name == name) {
+    if (_nameOf(node.realTarget) == name) {
       added.addAll(_SqlText._writes(node));
+      items.addAll(_SqlText._itemsOf(node));
     }
     super.visitMethodInvocation(node);
   }
@@ -578,21 +638,22 @@ class _ValueVisitor extends RecursiveAstVisitor<void> {
   @override
   void visitAssignmentExpression(AssignmentExpression node) {
     Expression target = node.leftHandSide;
-    String? written = switch (target) {
+    if (_nameOf(target) == name) {
+      bool adds = node.operator.type == TokenType.PLUS_EQ;
+      (adds ? added : values).add(node.rightHandSide);
+    }
+    if (target is IndexExpression && _nameOf(target.realTarget) == name) {
+      items.add(node.rightHandSide);
+    }
+    super.visitAssignmentExpression(node);
+  }
+
+  /// `name` or `this.name`
+  static String? _nameOf(Expression? target) {
+    return switch (target) {
       SimpleIdentifier() => target.name,
       PropertyAccess(target: ThisExpression()) => target.propertyName.name,
       _ => null,
     };
-    if (written == name) {
-      bool adds = node.operator.type == TokenType.PLUS_EQ;
-      (adds ? added : values).add(node.rightHandSide);
-    }
-    if (target is IndexExpression) {
-      Expression map = target.realTarget;
-      if (map is SimpleIdentifier && map.name == name) {
-        added.add(node.rightHandSide);
-      }
-    }
-    super.visitAssignmentExpression(node);
   }
 }

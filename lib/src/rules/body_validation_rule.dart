@@ -86,14 +86,23 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
   /// the variables that have all the input
   Set<String> _inputs = <String>{};
 
-  /// the helpers that were read, and if they give the input back
-  final Map<FunctionBody, bool> _seen = <FunctionBody, bool>{};
+  /// the variables that have an object made from the input, like
+  /// `SaveForm(req)` => its fields that have all the input
+  Map<String, Set<String>> _forms = <String, Set<String>>{};
+
+  /// the helpers that were read
+  final Map<FunctionBody, _Helper> _seen = <FunctionBody, _Helper>{};
+
+  /// the answer for each call, until a variable gets a new value. Without
+  /// this, calls in calls take very long.
+  final Map<AstNode, _Helper?> _calls = <AstNode, _Helper?>{};
 
   /// the first read
   AstNode? read;
+  int _reads = 0;
   bool validates = false;
 
-  static const Set<String> _reads = <String>{
+  static const Set<String> _readers = <String>{
     'all',
     'boolean',
     'except',
@@ -137,9 +146,8 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
                 'query',
                 'requestBody',
               }.contains(node.identifier.name)
-            : _isInput(node.prefix) && _isContent(node.identifier.name),
-      PropertyAccess() =>
-        _isInput(node.target) && _isContent(node.propertyName.name),
+            : _isPartOf(node.prefix, node.identifier.name),
+      PropertyAccess() => _isPartOf(node.target, node.propertyName.name),
       MethodInvocation() =>
         _isRequest(node.realTarget) &&
                 const <String>{
@@ -148,14 +156,37 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
                   'except',
                 }.contains(node.methodName.name) ||
             _isInput(node.realTarget) && _isContent(node.methodName.name) ||
-            _follow(node, node.realTarget),
+            (_follow(node, node.realTarget)?.gives ?? false),
+      InstanceCreationExpression() => _create(node)?.gives ?? false,
       _ => false,
+    };
+  }
+
+  /// true when the field [name] of [target] has all the input
+  bool _isPartOf(Expression? target, String name) {
+    Set<String>? form = _formOf(target);
+    if (form != null) return form.contains(name);
+    return _isInput(target) && _isContent(name);
+  }
+
+  /// The fields with the input, of an object that a constructor made from
+  /// it. Null for another value.
+  Set<String>? _formOf(AstNode? node) {
+    return switch (node) {
+      SimpleIdentifier() => _forms[node.name],
+      NamedArgument() => _formOf(node.argumentExpression),
+      ParenthesizedExpression() => _formOf(node.expression),
+      AwaitExpression() => _formOf(node.expression),
+      CascadeExpression() => _formOf(node.target),
+      MethodInvocation() => _follow(node, node.realTarget)?.form,
+      InstanceCreationExpression() => _create(node)?.form,
+      _ => null,
     };
   }
 
   /// the content of `req.requestBody`
   static bool _isContent(String name) {
-    return const <String>{'map', 'json', 'text', 'bytes'}.contains(name);
+    return const <String>{'map', 'json', 'text', 'parts'}.contains(name);
   }
 
   @override
@@ -164,16 +195,32 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
     if (_isRequest(value)) _requests.add(node.name.lexeme);
     // `SaveUser.fromMap(req.all())` also holds the input, for `validate()`
     if (_isInput(value) || _argumentsOf(value).any(_isInput)) {
-      _inputs.add(node.name.lexeme);
+      _addInput(node.name.lexeme);
     }
+    Set<String>? form = _formOf(value);
+    if (form != null) _addForm(node.name.lexeme, form);
     super.visitVariableDeclaration(node);
+  }
+
+  /// `SaveForm(DoxRequest req) : data = req.all()`
+  @override
+  void visitConstructorFieldInitializer(ConstructorFieldInitializer node) {
+    if (_isInput(node.expression)) _addInput(node.fieldName.name);
+    super.visitConstructorFieldInitializer(node);
   }
 
   @override
   void visitAssignmentExpression(AssignmentExpression node) {
     Expression target = node.leftHandSide;
-    if (target is SimpleIdentifier && _isInput(node.rightHandSide)) {
-      _inputs.add(target.name);
+    String? name = switch (target) {
+      SimpleIdentifier() => target.name,
+      PropertyAccess(target: ThisExpression()) => target.propertyName.name,
+      _ => null,
+    };
+    if (name != null) {
+      if (_isInput(node.rightHandSide)) _addInput(name);
+      Set<String>? form = _formOf(node.rightHandSide);
+      if (form != null) _addForm(name, form);
     }
     super.visitAssignmentExpression(node);
   }
@@ -198,7 +245,7 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
             node.argumentList.arguments.any(_isInput))) {
       validates = true;
     }
-    if (_isRequest(target) && _reads.contains(name)) read ??= node;
+    if (_isRequest(target) && _readers.contains(name)) _addRead(node);
     _follow(node, target);
     super.visitMethodInvocation(node);
   }
@@ -206,6 +253,31 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
   /// `P(req)` with no `new` or `const` is a call in the tree
   @override
   void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    _create(node);
+    super.visitInstanceCreationExpression(node);
+  }
+
+  void _addInput(String name) {
+    if (_inputs.add(name)) _calls.clear();
+  }
+
+  void _addForm(String name, Set<String> form) {
+    _forms[name] = form;
+    _calls.clear();
+  }
+
+  void _addRead(AstNode node) {
+    read ??= node;
+    _reads++;
+  }
+
+  /// Reads the constructor of `new P(req)`.
+  _Helper? _create(InstanceCreationExpression node) {
+    if (_calls.containsKey(node)) return _calls[node];
+    return _calls[node] = _readCreation(node);
+  }
+
+  _Helper? _readCreation(InstanceCreationExpression node) {
     NamedType type = node.constructorName.type;
     DartSource? near = app.sourceOf(node);
     // with no types, `new P.make(req)` looks like the class `make` of an
@@ -220,23 +292,27 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
         (prefix == null
             ? null
             : app.constructorOf(prefix, type.name.lexeme, near: near));
-    if (found != null) {
-      _read(
-        node.argumentList.arguments,
-        found.parameters,
-        found.body,
-        found.initializers,
-      );
-    }
-    super.visitInstanceCreationExpression(node);
+    return found == null
+        ? null
+        : _read(
+            node.argumentList.arguments,
+            found.parameters,
+            found.body,
+            found,
+          );
   }
 
   /// Reads a method of the controller, a static method, a constructor or a
   /// function that gets the request. A method of another object is not
-  /// known. Gives true when the helper gives the input back.
-  bool _follow(MethodInvocation call, Expression? target) {
+  /// known, and gives null.
+  _Helper? _follow(MethodInvocation call, Expression? target) {
+    if (_calls.containsKey(call)) return _calls[call];
+    return _calls[call] = _readCall(call, target);
+  }
+
+  _Helper? _readCall(MethodInvocation call, Expression? target) {
     List<Argument> arguments = call.argumentList.arguments;
-    if (!arguments.any(_isRequest) && !arguments.any(_isInput)) return false;
+    if (!arguments.any(_isRequest) && !arguments.any(_isInput)) return null;
     String name = call.methodName.name;
     DartSource? near = app.sourceOf(call);
     MethodDeclaration? method;
@@ -266,25 +342,26 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
     }
     FunctionExpression? code = function?.functionExpression;
     FunctionBody? body = method?.body ?? code?.body ?? constructor?.body;
-    if (body == null) return false;
+    if (body == null) return null;
     return _read(
       arguments,
       method?.parameters ?? code?.parameters ?? constructor?.parameters,
       body,
-      constructor?.initializers ?? const <AstNode>[],
+      constructor,
     );
   }
 
-  bool _read(
+  _Helper? _read(
     List<Argument> arguments,
     FormalParameterList? list,
     FunctionBody body,
-    Iterable<AstNode> initializers,
+    ConstructorDeclaration? constructor,
   ) {
     List<FormalParameter> parameters =
         list?.parameters ?? const <FormalParameter>[];
     Set<String> requests = <String>{};
     Set<String> inputs = <String>{};
+    Map<String, Set<String>> forms = <String, Set<String>>{};
     for (int i = 0; i < arguments.length; i++) {
       Argument argument = arguments[i];
       String? name = argument is NamedArgument
@@ -295,35 +372,83 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
       if (name == null) continue;
       if (_isRequest(argument)) requests.add(name);
       if (_isInput(argument)) inputs.add(name);
+      Set<String>? form = _formOf(argument);
+      if (form != null) forms[name] = form;
     }
-    if (requests.isEmpty && inputs.isEmpty) return false;
-    bool? before = _seen[body];
-    if (before != null) return before;
-    _seen[body] = false;
+    if (requests.isEmpty && inputs.isEmpty) return null;
+    _Helper? before = _seen[body];
+    if (before != null) {
+      if (before.reads) _reads++;
+      return before;
+    }
+    _Helper helper = _seen[body] = _Helper();
+    int reads = _reads;
     Set<String> oldRequests = _requests;
     Set<String> oldInputs = _inputs;
+    Map<String, Set<String>> oldForms = _forms;
     _requests = requests;
     _inputs = inputs;
-    for (AstNode initializer in initializers) {
-      initializer.accept(this);
-    }
+    _forms = forms;
+    _calls.clear();
+    constructor?.initializers.accept(this);
     body.accept(this);
-    bool gives = DartSource.returnsOf(body).any(_isInput);
-    _seen[body] = gives;
+    List<Expression> returns = DartSource.returnsOf(body);
+    helper.reads = _reads > reads;
+    if (constructor != null && constructor.factoryKeyword == null) {
+      helper.gives = helper.reads || inputs.isNotEmpty;
+      if (helper.gives) helper.form = _fieldsOf(constructor);
+    } else {
+      helper.gives = returns.any(_isInput);
+      helper.form = returns.map(_formOf).nonNulls.firstOrNull;
+    }
     _requests = oldRequests;
     _inputs = oldInputs;
-    return gives;
+    _forms = oldForms;
+    _calls.clear();
+    return helper;
+  }
+
+  /// The fields and getters with all the input, after [constructor] ran.
+  Set<String> _fieldsOf(ConstructorDeclaration constructor) {
+    ClassDeclaration? type = constructor
+        .thisOrAncestorOfType<ClassDeclaration>();
+    for (ClassMember member in type?.body.members ?? const <ClassMember>[]) {
+      if (member is MethodDeclaration &&
+          member.isGetter &&
+          DartSource.returnsOf(member.body).any(_isInput)) {
+        _addInput(member.name.lexeme);
+      }
+    }
+    return _inputs;
   }
 
   @override
   void visitPrefixedIdentifier(PrefixedIdentifier node) {
-    if (_isInput(node)) read ??= node;
+    AstNode? parent = node.parent;
+    // `req.requestBody.kind` is not the content
+    bool isOther =
+        parent is PropertyAccess &&
+        node.identifier.name == 'requestBody' &&
+        !_isContent(parent.propertyName.name);
+    if (_isInput(node) && !isOther) _addRead(node);
     super.visitPrefixedIdentifier(node);
   }
 
   @override
   void visitPropertyAccess(PropertyAccess node) {
-    if (_isInput(node)) read ??= node;
+    if (_isInput(node)) _addRead(node);
     super.visitPropertyAccess(node);
   }
+}
+
+/// What is known of a helper that gets the request.
+class _Helper {
+  /// true when it reads the input
+  bool reads = false;
+
+  /// true when it gives the input back
+  bool gives = false;
+
+  /// see [_InputVisitor._formOf]
+  Set<String>? form;
 }

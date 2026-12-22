@@ -1,8 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:analyzer/dart/ast/ast.dart';
-
 import 'audit_app.dart';
 import 'audit_config.dart';
 import 'audit_finding.dart';
@@ -233,14 +231,9 @@ class Audit {
   }
 
   static bool _hidesController(AuditApp app) {
-    bool hasClosure = false;
     for (AuditRoute route in app.routes) {
-      if (route.isWrite && route.handler == 'Closure') hasClosure = true;
-    }
-    if (!hasClosure) return false;
-    for (DartSource source in app.sources) {
-      for (ClassDeclaration type in source.classes) {
-        if (type.namePart.typeName.lexeme.endsWith('Controller')) return true;
+      if (route.isWrite && route.handler == 'Closure') {
+        return app.routesController;
       }
     }
     return false;

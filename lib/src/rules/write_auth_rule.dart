@@ -105,6 +105,11 @@ class WriteAuthRule extends AuditRule {
   }
 
   static bool _isOptionalClass(CompilationUnitMember type) {
+    // `class M({super.optional = true}) extends AuthMiddleware {}`
+    if (type is ClassDeclaration &&
+        _optional.hasMatch(type.namePart.toSource())) {
+      return true;
+    }
     for (ClassMember member
         in DartSource.membersOf(type) ?? const <ClassMember>[]) {
       // this method makes an optional copy, the class itself is not optional

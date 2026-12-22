@@ -106,6 +106,7 @@ A result with no problems does not prove that the app is safe. The audit does no
 - Input that a closure reads, or that a service reads from the request.
 - Input that a method reads after a check of other input. One check is sufficient for the full method.
 - SQL that is all in a parameter or in a field of a DTO, or that comes from another function or from a pattern like `var (a, b) = ...`.
+- SQL from a list that another function fills, like `fill(names, input)`.
 - SQL that starts with an unusual word, in a method like `query()` that other classes can also have.
 - `AuthMiddleware(optional: true)` on a group or a router, or in a variable. The audit finds it only in the call of the route.
 - A CORS origin that comes from a variable or from the environment.

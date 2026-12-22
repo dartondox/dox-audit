@@ -22,6 +22,36 @@ class DartSource {
 
   CompilationUnit get unit => _parsed.unit;
 
+  /// The file of the library: another file when this one is a part of it.
+  late final String libraryPath = _libraryPath();
+
+  String _libraryPath() {
+    for (PartOfDirective directive
+        in unit.directives.whereType<PartOfDirective>()) {
+      return _pathOf(directive.uri) ?? path;
+    }
+    return path;
+  }
+
+  /// the files that this one imports, as paths in the app
+  late final Set<String> imports = <String>{
+    for (ImportDirective directive
+        in unit.directives.whereType<ImportDirective>())
+      ?_pathOf(directive.uri),
+  };
+
+  /// `package:app/a.dart` gives `lib/a.dart`. The path of another package is
+  /// not in the app, so it does no harm.
+  String? _pathOf(StringLiteral? uri) {
+    Uri? found = Uri.tryParse(uri?.stringValue ?? '');
+    if (found == null || found.path.isEmpty) return null;
+    return switch (found.scheme) {
+      'package' => 'lib/${found.pathSegments.skip(1).join('/')}',
+      '' => Uri.parse(path).resolveUri(found).path,
+      _ => null,
+    };
+  }
+
   /// The files of `lib/` in [root], without the generated ones.
   static List<DartSource> readAll(Directory root) {
     Directory lib = Directory('${root.path}/lib');

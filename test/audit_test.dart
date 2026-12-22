@@ -841,6 +841,200 @@ void main() {
     });
   });
 
+  group('raw-sql, fifth review', () {
+    List<AuditFinding> inClass(String code, [String other = '']) {
+      return only(
+        const RawSqlRule(),
+        AuditApp(
+          sources: <DartSource>[
+            DartSource('lib/a.dart', 'class R { $code }'),
+            DartSource('lib/b.dart', other),
+          ],
+        ),
+      );
+    }
+
+    test('a parameter of a closure is not a fixed value with its name', () {
+      const String loop =
+          "f(p, q) { var w = ''; p.forEach((k, v) { w += '\$k = 1'; }); "
+          'q.whereRaw(w); }';
+      expect(inClass(loop, "const String k = 'id';"), hasLength(1));
+      expect(inClass("final String k = 'id'; $loop"), hasLength(1));
+      for (String code in <String>[
+        "final k = 'x'; var w = ''; p.forEach((k) { w += '\$k = 1'; }); q.whereRaw(w);",
+        "var w = ''; for (final k in ['a']) { w += k; } p.forEach((k, v) { w += '\$k = 1'; }); q.whereRaw(w);",
+        "var w = ''; void add(String t) { w += '\$t = 1'; } add(p); q.whereRaw(w);",
+      ]) {
+        expect(sql(code), hasLength(1), reason: code);
+      }
+    });
+
+    test('this.name is the field, not a variable', () {
+      expect(
+        inClass(
+          "String t; f(q) { final t = 'x'; q.whereRaw('\${this.t}.id = 1'); }",
+        ),
+        hasLength(1),
+      );
+      expect(
+        inClass(
+          "final String t = 'x'; f(q, t) { q.whereRaw('\${this.t}.id = 1'); }",
+        ),
+        isEmpty,
+      );
+    });
+
+    test('accepts a list of whole statements', () {
+      for (String code in <String>[
+        'for (final s in [buildA(), buildB()]) { q.rawQuery(s); }',
+        "for (final s in [p, 'id']) { q.orderByRaw(s); }",
+        'final l = [buildA()]; q.rawQuery(l.first);',
+        'final l = <String>[]; l.add(buildA()); q.rawQuery(l.last);',
+        'final l = files.map((f) => f.read()).toList(); for (final s in l) { q.rawQuery(s); }',
+        "final l = file.readAsLinesSync(); q.rawQuery(l.join(' '));",
+      ]) {
+        expect(sql(code), isEmpty, reason: code);
+      }
+    });
+
+    test('finds a value in a list that becomes one text', () {
+      for (String code in <String>[
+        "final l = ['a = 1', p]; q.whereRaw(l.join(' and '));",
+        "final l = []; l.add(p); q.whereRaw(l.join(' and '));",
+        "q.whereRaw([...['a', p]].join(' and '));",
+        "for (final s in ['a = \$p']) { q.whereRaw(s); }",
+        "q.whereRaw(p.map((x) => x).join(' and '));",
+        "q.orderByRaw('\${['id'].firstWhere((x) => x == p, orElse: () => p)} desc');",
+        "q.whereRaw('a = \${p.substring(1)}');",
+        "final s = 'a = \$p'; q.whereRaw(s.substring(1));",
+        "final l = ['a = \$p', null]; for (final s in l.nonNulls) { q.whereRaw(s); }",
+      ]) {
+        expect(sql(code), hasLength(1), reason: code);
+      }
+    });
+
+    test('a deep nest of maps is fast', () {
+      String code = 'p';
+      for (int i = 0; i < 24; i++) {
+        code = "$code.map((a) => '\$a \$a')";
+      }
+      Stopwatch watch = Stopwatch()..start();
+      expect(sql('q.whereRaw($code.join());'), hasLength(1));
+      expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+    });
+  });
+
+  group('body-validation, fifth review', () {
+    const String form =
+        'class SaveForm { SaveForm(DoxRequest q) : data = q.all(), '
+        "id = q.input('id'); SaveForm._(this.data); "
+        'factory SaveForm.of(DoxRequest q) => SaveForm._(q.all()); '
+        'final Map data; final String id; Map get map => data; }';
+    int count(String code, [String more = '']) {
+      return only(
+        const BodyValidationRule(),
+        AuditApp(
+          routes: <AuditRoute>[route('POST', 'store')],
+          sources: <DartSource>[
+            DartSource(
+              controllerFile,
+              '$more class PostController { store(DoxRequest r) { $code } } $form',
+            ),
+          ],
+        ),
+      ).length;
+    }
+
+    test('an object made from the request can validate itself', () {
+      for (String code in <String>[
+        'var f = SaveForm(r); f.validate(); g(f.data);',
+        'SaveForm(r).validate();',
+        'var f = new SaveForm(r); f.validate();',
+        'var f = SaveForm.of(r); f.validate();',
+        's.parse(SaveForm(r).data);',
+        's.parse(new SaveForm(r).map);',
+        'var f = SaveForm.of(r); s.parse(f.data);',
+        'var f = SaveForm(r); check(f);',
+      ]) {
+        expect(count(code, 'check(x) { s.parse(x.data); }'), 0, reason: code);
+      }
+      for (String code in <String>[
+        'var f = SaveForm(r); g(f.data);',
+        // this converts one field
+        'var f = SaveForm(r); int.parse(f.id);',
+      ]) {
+        expect(count(code), 1, reason: code);
+      }
+    });
+
+    test('the kind of the body is not input', () {
+      expect(count('if (r.requestBody.kind == k) throw 1;'), 0);
+      expect(count('g(r.requestBody.parts);'), 1);
+      expect(count('g(r.requestBody);'), 1);
+    });
+
+    test('a helper that is called again gives the same answer', () {
+      expect(count('g(all(r)); s.parse(all(r));', 'all(q) => q.all();'), 0);
+    });
+
+    test('a deep nest of calls is fast', () {
+      String code = 'r.all()';
+      for (int i = 0; i < 18; i++) {
+        code = 'Box(child: $code)';
+      }
+      Stopwatch watch = Stopwatch()..start();
+      expect(count('g($code);', 'class Box { Box({this.child}); }'), 1);
+      expect(watch.elapsed, lessThan(const Duration(seconds: 2)));
+    });
+
+    test('finds a helper in its library or in an import', () {
+      int find(String directive, String name, String path, String other) {
+        return only(
+          const BodyValidationRule(),
+          AuditApp(
+            routes: <AuditRoute>[route('POST', 'store')],
+            sources: <DartSource>[
+              DartSource('lib/a.dart', '$name(q) => q.validate();'),
+              DartSource(
+                controllerFile,
+                '$directive class PostController { store(DoxRequest r) { $name(r); } }',
+              ),
+              DartSource(path, other),
+            ],
+          ),
+        ).length;
+      }
+
+      expect(
+        find(
+          "part 'x/p.dart';",
+          '_in',
+          'lib/x/p.dart',
+          "part of '../post.controller.dart'; _in(q) => q.all();",
+        ),
+        1,
+      );
+      for (String uri in <String>['x/p.dart', 'package:app/x/p.dart']) {
+        expect(
+          find("import '$uri';", 'save', 'lib/x/p.dart', 'save(q) => q.all();'),
+          1,
+          reason: uri,
+        );
+      }
+      // a private name of another library is not the same helper
+      expect(find('', '_in', 'lib/z.dart', '_in(q) => q.all();'), 0);
+    });
+  });
+
+  test('write-auth: a primary constructor can make a class optional', () {
+    expect(
+      _writeAuthOf(
+        'class M({super.optional = true}) extends AuthMiddleware {}',
+      ),
+      hasLength(1),
+    );
+  });
+
   test('write-auth: asOptional does not make the class optional', () {
     for (String code in <String>[
       'asOptional() => M()..optional = true;',
@@ -1206,8 +1400,30 @@ void main() {
       };
       File('lib/a.dart')
         ..createSync(recursive: true)
-        ..writeAsStringSync('class AController {}');
-      expect((await run(json)).$1, 2);
+        ..writeAsStringSync('class AController { int n = 0; store(r) {} }');
+      // the route is a real closure, so the build has nothing to write
+      expect((await run(json)).$1, 0);
+      for (String code in <String>[
+        "Route.post('/a', (AController c) => c.store);",
+        "Route.post('/a', <dynamic>[M(), (AController c) => c.store]);",
+        "dox.Route.post('/a', (AController().store));",
+        "Route.resource('a', AController);",
+        "Route.resource('a', AController());",
+      ]) {
+        File('lib/b.dart').writeAsStringSync('f() { $code }');
+        expect((await run(json)).$1, 2, reason: code);
+      }
+      for (String code in <String>[
+        "Route.post('/a', (r) => AController().store(r));",
+        "Route.post('/a', (r) => AController().n);",
+        "Route.post('/a', handlers.save);",
+      ]) {
+        File('lib/b.dart').writeAsStringSync('f() { $code }');
+        expect((await run(json)).$1, 0, reason: code);
+      }
+      File('lib/b.dart').writeAsStringSync(
+        "f() { Route.post('/a', (AController c) => c.store); }",
+      );
       File('lib/generated/openapi.g.dart').createSync(recursive: true);
       expect((await run(json)).$1, 0);
     });
