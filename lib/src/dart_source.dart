@@ -52,10 +52,19 @@ class DartSource {
     return null;
   }
 
-  MethodDeclaration? method(String className, String name) {
-    ClassDeclaration? type = classNamed(className);
-    if (type == null) return null;
-    for (ClassMember member in type.body.members) {
+  MixinDeclaration? mixinNamed(String name) {
+    for (MixinDeclaration type
+        in unit.declarations.whereType<MixinDeclaration>()) {
+      if (type.name.lexeme == name) return type;
+    }
+    return null;
+  }
+
+  static MethodDeclaration? methodIn(
+    Iterable<ClassMember> members,
+    String name,
+  ) {
+    for (ClassMember member in members) {
       if (member is MethodDeclaration && member.name.lexeme == name) {
         return member;
       }
@@ -79,14 +88,16 @@ class DartSource {
   /// The line of a character, from 1.
   int lineAt(int offset) => _parsed.lineInfo.getLocation(offset).lineNumber;
 
-  /// True when [line] or the line above it has the comment
-  /// `// dox-audit: ignore <rule>`.
+  /// True when [line] has the comment `// dox-audit: ignore <rule>`, or
+  /// the line above it is only that comment.
   bool ignores(String rule, int line) {
     RegExp comment = RegExp(
       '//\\s*dox-audit:\\s*ignore\\s+${RegExp.escape(rule)}(?![\\w-])',
     );
     List<String> lines = text.split('\n');
     return comment.hasMatch(lines[line - 1]) ||
-        (line > 1 && comment.hasMatch(lines[line - 2]));
+        (line > 1 &&
+            lines[line - 2].trimLeft().startsWith('//') &&
+            comment.hasMatch(lines[line - 2]));
   }
 }

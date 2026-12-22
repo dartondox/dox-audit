@@ -1,3 +1,5 @@
+import 'package:analyzer/dart/ast/ast.dart';
+
 import '../audit_app.dart';
 import '../audit_finding.dart';
 import '../audit_rule.dart';
@@ -8,7 +10,8 @@ class HiddenSecretRule extends AuditRule {
   const HiddenSecretRule();
 
   static final RegExp _secret = RegExp(
-    r'(^|_)(password|passwd|passcode|secret|token|api_?key|private_?key)(_|$)',
+    r'(^|_)(password|passwd|pwd|passcode|passphrase|secret|token|otp|'
+    r'credential|api_?key|private_?key)s?(_(?!type(_|$))|$)',
   );
 
   @override
@@ -42,13 +45,21 @@ class HiddenSecretRule extends AuditRule {
   bool _isHidden(AuditApp app, AuditModel model, AuditField field) {
     List<String>? hidden = model.hidden;
     if (hidden == null) {
-      // The code calculates the list. The name in quotes, other than in an
-      // annotation, is the best sign that is there.
-      String text = (app.source(model.file)?.text ?? '').replaceAll(
-        RegExp(r'@\w+\([^)]*\)'),
-        '',
-      );
-      if (RegExp('[\'"]${RegExp.escape(field.column)}[\'"]').hasMatch(text)) {
+      // The code calculates the list. The name in quotes, in the `hidden`
+      // member or a constructor, is the best sign that is there.
+      StringBuffer text = StringBuffer();
+      for (ClassMember member
+          in app.source(model.file)?.classNamed(model.name)?.body.members ??
+              const <ClassMember>[]) {
+        if (member is ConstructorDeclaration ||
+            member is MethodDeclaration && member.name.lexeme == 'hidden' ||
+            member is FieldDeclaration &&
+                member.fields.variables.any(_isHiddenField)) {
+          text.write(member.toSource());
+        }
+      }
+      if (RegExp('[\'"]${RegExp.escape(field.column)}[\'"]')
+          .hasMatch('$text')) {
         return true;
       }
     } else if (hidden.contains(field.column)) {
@@ -56,6 +67,10 @@ class HiddenSecretRule extends AuditRule {
     }
     List<String> visible = model.visible ?? const <String>[];
     return visible.isNotEmpty && !visible.contains(field.column);
+  }
+
+  static bool _isHiddenField(VariableDeclaration field) {
+    return field.name.lexeme == 'hidden';
   }
 
   /// `apiToken` gives `api_token`

@@ -17,8 +17,9 @@ class RawSqlRule extends AuditRule {
 
   @override
   Iterable<AuditFinding> check(AuditApp app) sync* {
+    Set<String> constants = _constants(app);
     for (DartSource source in app.sources) {
-      _SqlVisitor visitor = _SqlVisitor();
+      _SqlVisitor visitor = _SqlVisitor(constants);
       source.unit.accept(visitor);
       for (MethodInvocation call in visitor.found) {
         yield AuditFinding(
@@ -34,13 +35,28 @@ class RawSqlRule extends AuditRule {
       }
     }
   }
+
+  Set<String> _constants(AuditApp app) {
+    return <String>{
+      for (DartSource source in app.sources)
+        for (ClassDeclaration type in source.classes)
+          for (ClassMember member in type.body.members)
+            if (member is FieldDeclaration && member.fields.isConst)
+              for (VariableDeclaration field in member.fields.variables)
+                '${type.namePart.typeName.lexeme}.${field.name.lexeme}',
+    };
+  }
 }
 
 class _SqlVisitor extends RecursiveAstVisitor<void> {
+  _SqlVisitor(this.constants);
+
+  final Set<String> constants;
   final List<MethodInvocation> found = <MethodInvocation>[];
 
   /// these methods of dox_orm always get SQL
   static const Set<String> _raw = <String>{
+    'rawQuery',
     'whereRaw',
     'orWhereRaw',
     'havingRaw',
@@ -54,7 +70,13 @@ class _SqlVisitor extends RecursiveAstVisitor<void> {
   };
 
   /// other classes can have these too, so the text must look like SQL
-  static const Set<String> _maybe = <String>{'query', 'execute'};
+  static const Set<String> _maybe = <String>{
+    'query',
+    'queryRows',
+    'execute',
+    'stream',
+    'streamRows',
+  };
 
   static final RegExp _sql = RegExp(
     r'^\s*(select|insert|update|delete|with|alter|create|drop|truncate|call)\s',
@@ -69,18 +91,21 @@ class _SqlVisitor extends RecursiveAstVisitor<void> {
     if (!maybe && !_raw.contains(name)) return;
     Argument? first = node.argumentList.arguments.firstOrNull;
     if (first is! Expression) return;
-    _SqlText text = _SqlText(node)..add(first);
+    _SqlText text = _SqlText(node, constants)..add(first);
     if (!text.hasValue || maybe && !_sql.hasMatch('${text.start}')) return;
     found.add(node);
   }
 }
 
-/// Reads the text that a call gets. It follows a local variable to its
-/// values, but not a parameter or a call.
+/// Reads the text that a call gets. It follows a variable to its values,
+/// but not a parameter or a call.
 class _SqlText {
-  _SqlText(this.call);
+  _SqlText(this.call, this.constants);
 
   final MethodInvocation call;
+
+  /// `Class.name` of each `static const` of the app
+  final Set<String> constants;
 
   /// the text that the code shows
   final StringBuffer start = StringBuffer();
@@ -90,25 +115,55 @@ class _SqlText {
 
   final Set<String> _seen = <String>{};
 
-  void add(Expression value) {
-    if (value is ParenthesizedExpression) {
-      add(value.expression);
-    } else if (value is SimpleStringLiteral) {
-      start.write(value.value);
-    } else if (value is AdjacentStrings) {
-      value.strings.forEach(add);
-    } else if (value is StringInterpolation) {
-      _addInterpolation(value);
-    } else if (value is BinaryExpression &&
-        value.operator.type == TokenType.PLUS) {
-      _addPart(value.leftOperand);
-      _addPart(value.rightOperand);
-    } else if (value is ConditionalExpression) {
-      add(value.thenExpression);
-      add(value.elseExpression);
-    } else if (value is SimpleIdentifier) {
-      _addVariable(value.name);
+  /// The members of a request that give the input of the client.
+  static final RegExp _input = RegExp(
+    r'\.(input|all|only|header|cookie)\(|\.(body|query|param)\[',
+  );
+
+  /// Reads [value]. With [isPart], it is a part of a longer text. A value
+  /// that is the whole text can be SQL from another place, so it counts
+  /// only when it comes from the request.
+  void add(Expression value, {bool isPart = false}) {
+    switch (value) {
+      case ParenthesizedExpression():
+        add(value.expression, isPart: isPart);
+      case AsExpression():
+        add(value.expression, isPart: isPart);
+      case PostfixExpression():
+        add(value.operand, isPart: isPart);
+      case SimpleStringLiteral():
+        start.write(value.value);
+      case AdjacentStrings():
+        value.strings.forEach(add);
+      case StringInterpolation():
+        _addInterpolation(value);
+      case BinaryExpression() when value.operator.type == TokenType.PLUS:
+        add(value.leftOperand, isPart: true);
+        add(value.rightOperand, isPart: true);
+      case BinaryExpression()
+          when value.operator.type == TokenType.QUESTION_QUESTION:
+        add(value.leftOperand, isPart: isPart);
+        add(value.rightOperand, isPart: isPart);
+      case ConditionalExpression():
+        add(value.thenExpression, isPart: isPart);
+        add(value.elseExpression, isPart: isPart);
+      case SwitchExpression():
+        for (SwitchExpressionCase item in value.cases) {
+          add(item.expression, isPart: isPart);
+        }
+      case SimpleIdentifier():
+        _addVariable(value.name, isPart);
+      case PrefixedIdentifier() when constants.contains(value.name):
+      case Literal():
+        break;
+      default:
+        if (isPart || _input.hasMatch(value.toSource())) _addValue();
     }
+  }
+
+  void _addValue() {
+    hasValue = true;
+    start.write('?');
   }
 
   void _addInterpolation(StringInterpolation value) {
@@ -116,46 +171,36 @@ class _SqlText {
       if (element is InterpolationString) {
         start.write(element.value);
       } else if (element is InterpolationExpression) {
-        _addPart(element.expression);
+        add(element.expression, isPart: true);
       }
     }
   }
 
-  /// one part of a longer text
-  void _addPart(Expression part) {
-    if (part is StringLiteral ||
-        part is ParenthesizedExpression ||
-        part is BinaryExpression ||
-        part is ConditionalExpression) {
-      add(part);
-    } else if (part is! IntegerLiteral &&
-        !(part is SimpleIdentifier && _isConst(part.name))) {
-      hasValue = true;
-      start.write('?');
-    }
-  }
-
-  void _addVariable(String name) {
+  void _addVariable(String name, bool isPart) {
     if (!_seen.add(name)) return;
-    FunctionBody? body = call.thisOrAncestorOfType<FunctionBody>();
     // the outermost function also has the variables that a closure uses
-    while (body != null) {
-      FunctionBody? outer = body.parent?.thisOrAncestorOfType<FunctionBody>();
-      if (outer == null) break;
-      body = outer;
+    AstNode? function;
+    for (AstNode? node = call; node != null; node = node.parent) {
+      if (node is FunctionBody) function = node.parent;
     }
-    if (body == null) return;
     _ValueVisitor values = _ValueVisitor(name);
-    body.accept(values);
-    values.values.forEach(add);
-    values.added.forEach(_addPart);
-  }
-
-  /// true for a `const` of this file with the name [name]
-  bool _isConst(String name) {
-    _ConstVisitor visitor = _ConstVisitor(name);
-    call.root.accept(visitor);
-    return visitor.found;
+    function?.accept(values);
+    if (values.isEmpty) {
+      // not a name of the function: a field or a variable of the file
+      _FixedVisitor fixed = _FixedVisitor(name);
+      call.root.accept(fixed);
+      values.values.addAll(fixed.values);
+    }
+    if (values.isUnknown || values.isEmpty) {
+      if (isPart) _addValue();
+      return;
+    }
+    for (Expression value in values.values) {
+      add(value, isPart: isPart);
+    }
+    for (Expression value in values.added) {
+      add(value, isPart: true);
+    }
   }
 }
 
@@ -168,6 +213,29 @@ class _ValueVisitor extends RecursiveAstVisitor<void> {
 
   /// from `sql += value`
   final List<Expression> added = <Expression>[];
+
+  /// true for a parameter or the variable of a loop
+  bool isUnknown = false;
+
+  bool get isEmpty => values.isEmpty && added.isEmpty && !isUnknown;
+
+  @override
+  void visitRegularFormalParameter(RegularFormalParameter node) {
+    if (node.name?.lexeme == name) isUnknown = true;
+    super.visitRegularFormalParameter(node);
+  }
+
+  @override
+  void visitDeclaredIdentifier(DeclaredIdentifier node) {
+    if (node.name.lexeme == name) isUnknown = true;
+    super.visitDeclaredIdentifier(node);
+  }
+
+  @override
+  void visitDeclaredVariablePattern(DeclaredVariablePattern node) {
+    if (node.name.lexeme == name) isUnknown = true;
+    super.visitDeclaredVariablePattern(node);
+  }
 
   @override
   void visitVariableDeclaration(VariableDeclaration node) {
@@ -187,17 +255,21 @@ class _ValueVisitor extends RecursiveAstVisitor<void> {
   }
 }
 
-class _ConstVisitor extends RecursiveAstVisitor<void> {
-  _ConstVisitor(this.name);
+/// The value of a `const` or `final` of the file or of a class.
+class _FixedVisitor extends RecursiveAstVisitor<void> {
+  _FixedVisitor(this.name);
 
   final String name;
-  bool found = false;
+  final List<Expression> values = <Expression>[];
 
   @override
   void visitVariableDeclarationList(VariableDeclarationList node) {
-    if (node.isConst) {
+    // a local variable of another function has nothing to do with it
+    if ((node.isConst || node.isFinal) &&
+        node.parent is! VariableDeclarationStatement) {
       for (VariableDeclaration variable in node.variables) {
-        if (variable.name.lexeme == name) found = true;
+        Expression? value = variable.initializer;
+        if (variable.name.lexeme == name && value != null) values.add(value);
       }
     }
     super.visitVariableDeclarationList(node);

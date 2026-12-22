@@ -51,17 +51,31 @@ class Audit {
       return 2;
     }
     List<AuditFinding> findings;
+    List<AuditRoute> unknown;
     try {
-      findings = check(await _read());
+      AuditApp app = await _read();
+      unknown = app.unknownHandlers;
+      findings = check(app);
     } on AuditException catch (error) {
       _err.writeln(error);
       return 2;
     }
-    _out.writeln(
-      json
-          ? jsonEncode(<String, Object?>{'findings': findings})
-          : text(findings),
-    );
+    if (json) {
+      _out.writeln(
+        jsonEncode(<String, Object?>{
+          'findings': findings,
+          'unchecked': <String>[for (AuditRoute route in unknown) route.label],
+        }),
+      );
+    } else {
+      _out.writeln(text(findings));
+    }
+    for (AuditRoute route in unknown) {
+      _err.writeln(
+        'body-validation could not check ${route.label}: the code of '
+        '${route.handler} was not found.',
+      );
+    }
     return findings.isEmpty ? 0 : 1;
   }
 
@@ -174,13 +188,49 @@ class Audit {
         'dox_builder that have it (3.3.0 or later for the packages).',
       );
     }
+    AuditApp app = AuditApp.fromDescribe(json, Directory.current);
     Object? state = json['dox'];
-    if (state is Map && state['stale'] == true) {
-      _err.writeln(
-        'Warning: the generated files are older than the code, so the model '
-        'checks can be wrong. Run `dox build_runner:build`.',
+    if (state is Map && state['stale'] == true && _isStale(app)) {
+      throw const AuditException(
+        'The generated files are older than the code, so the audit did not '
+        'run. Run `dox build_runner:build` first.',
       );
     }
-    return AuditApp.fromDescribe(json, Directory.current);
+    // without this file, `dox describe` does not know the controllers
+    if (app.unknownHandlers.isNotEmpty &&
+        !File('lib/generated/openapi.g.dart').existsSync()) {
+      throw const AuditException(
+        'There is no lib/generated/openapi.g.dart, so the audit did not run. '
+        'Run `dox build_runner:build` and correct its errors.',
+      );
+    }
+    return app;
+  }
+
+  /// `dox describe` also says stale after a change of the audit config,
+  /// which no generated file uses. So look at the other files.
+  bool _isStale(AuditApp app) {
+    File config = File('lib/config/audit.dart');
+    if (!config.existsSync()) return true;
+    for (AuditModel model in app.models) {
+      if (!File(model.file).existsSync()) return true;
+    }
+    DateTime? built;
+    for (String path in const <String>[
+      'lib/generated/describe.g.json',
+      'lib/generated/openapi.g.dart',
+      '.dart_tool/build/asset_graph.json',
+    ]) {
+      File file = File(path);
+      if (!file.existsSync()) continue;
+      DateTime date = file.lastModifiedSync();
+      if (built == null || date.isAfter(built)) built = date;
+    }
+    if (built == null) return true;
+    for (DartSource source in app.sources) {
+      if (source.path == 'lib/config/audit.dart') continue;
+      if (File(source.path).lastModifiedSync().isAfter(built)) return true;
+    }
+    return false;
   }
 }

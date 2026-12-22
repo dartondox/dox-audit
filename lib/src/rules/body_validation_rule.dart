@@ -29,8 +29,15 @@ class BodyValidationRule extends AuditRule {
       for (FormalParameter parameter
           in method.parameters?.parameters ?? const <FormalParameter>[]) {
         TypeAnnotation? type = parameter.type;
+        // Dox gives the request to a parameter with no type too
+        if (type == null) request ??= parameter.name?.lexeme;
         if (type is! NamedType) continue;
-        if (type.name.lexeme == 'DoxRequest') request = parameter.name?.lexeme;
+        if (const <String>{
+          'DoxRequest',
+          'IDoxRequest',
+        }.contains(type.name.lexeme)) {
+          request = parameter.name?.lexeme;
+        }
         if (dtos.contains(type.name.lexeme)) hasDto = true;
       }
       if (request == null || hasDto) continue;
@@ -43,8 +50,8 @@ class BodyValidationRule extends AuditRule {
         fix:
             'Take a @Dto class as a parameter of ${route.handler}, or call '
             '$request.validate().',
-        file: route.file,
-        line: app.source(route.file)!.lineAt(visitor.read!),
+        file: app.sourceOf(method)!.path,
+        line: app.sourceOf(method)!.lineAt(visitor.read!),
         route: route.label,
       );
     }
@@ -109,7 +116,10 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
     String name = node.methodName.name;
     Expression? target = node.target;
     String? on = target is SimpleIdentifier ? target.name : null;
-    if (_validators.contains(name) && !_converters.contains(on)) {
+    // `Decimal.parse(req.input('a'))` only converts one field
+    if (_validators.contains(name) &&
+        !_converters.contains(on) &&
+        !node.argumentList.toSource().contains('$request.input(')) {
       validates = true;
     }
     if (on == request && _reads.contains(name)) read ??= node.offset;

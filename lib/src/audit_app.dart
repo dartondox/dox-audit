@@ -42,20 +42,70 @@ class AuditApp {
     return null;
   }
 
-  /// The code of the controller method of [route]. Null for a closure, or
-  /// when the class name is in two files.
+  /// The code of the controller method of [route], also when it comes from
+  /// a parent class or a mixin. Null when it is not known.
   MethodDeclaration? handlerOf(AuditRoute route) {
     List<String> names = route.handler.split('.');
     if (names.length != 2) return null;
-    return source(route.file)?.method(names.first, names.last);
+    ClassDeclaration? type = source(route.file)?.classNamed(names.first);
+    return type == null ? null : _method(type, names.last, <String>{});
   }
 
-  /// The line of the controller method of [route].
+  MethodDeclaration? _method(
+    ClassDeclaration type,
+    String name,
+    Set<String> seen,
+  ) {
+    if (!seen.add(type.namePart.typeName.lexeme)) return null;
+    MethodDeclaration? own = DartSource.methodIn(type.body.members, name);
+    if (own != null) return own;
+    for (NamedType parent in <NamedType>[
+      ...?type.withClause?.mixinTypes,
+      ?type.extendsClause?.superclass,
+    ]) {
+      String parentName = parent.name.lexeme;
+      for (DartSource source in sources) {
+        MixinDeclaration? mixin = source.mixinNamed(parentName);
+        ClassDeclaration? base = source.classNamed(parentName);
+        MethodDeclaration? found = mixin != null
+            ? DartSource.methodIn(mixin.body.members, name)
+            : base != null
+            ? _method(base, name, seen)
+            : null;
+        if (found != null) return found;
+      }
+    }
+    return null;
+  }
+
+  /// The file that has [node].
+  DartSource? sourceOf(AstNode node) {
+    for (DartSource source in sources) {
+      if (identical(source.unit, node.root)) return source;
+    }
+    return null;
+  }
+
+  /// The line of the controller method of [route], when it is in the file
+  /// of the route.
   int? lineOf(AuditRoute route) {
     MethodDeclaration? method = handlerOf(route);
-    return method == null
+    DartSource? file = method == null ? null : sourceOf(method);
+    return file == null || file.path != route.file
         ? null
-        : source(route.file)!.lineAt(method.name.offset);
+        : file.lineAt(method!.name.offset);
+  }
+
+  /// The write routes with a named handler whose code is not known. The
+  /// rules can not read the code of these.
+  List<AuditRoute> get unknownHandlers {
+    return <AuditRoute>[
+      for (AuditRoute route in routes)
+        if (route.isWrite &&
+            route.handler != 'Closure' &&
+            handlerOf(route) == null)
+          route,
+    ];
   }
 }
 

@@ -1,4 +1,4 @@
-## Unreleased
+## 0.0.1
 
 - First version. `dox audit` finds five types of security problem in a Dox app:
   - `write-auth`: a write route with no auth middleware.

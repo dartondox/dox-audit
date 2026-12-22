@@ -25,9 +25,11 @@ lib/app/http/controllers/post.controller.dart:27  [write-auth] POST /api/posts h
 | --- | --- |
 | 0 | The audit found no problems. |
 | 1 | The audit found problems. |
-| 2 | The audit did not run. For example, the app does not compile. |
+| 2 | The audit did not run. For example, the app does not compile, or the generated files are older than the code. |
 
-Use `dox audit --json` to get the result as JSON.
+Run `dox build_runner:build` before the audit, also in CI.
+
+Use `dox audit --json` to get the result as JSON. `unchecked` lists the write routes whose controller code was not found. The `body-validation` rule could not check these routes.
 
 ## Rules
 
@@ -55,7 +57,7 @@ const AuditConfig auditConfig = AuditConfig(
 - `ignore`: one rule for one route. Write the route as `dox route:list` shows it.
 - `disabled`: the rules that do not run.
 
-To ignore one line of code, put a comment on that line or on the line above it:
+To ignore one line of code, put a comment at its end, or alone on the line above it:
 
 ```dart
 // dox-audit: ignore raw-sql
@@ -98,7 +100,8 @@ A result with no problems does not prove that the app is safe. The audit does no
 - Code that is not in `lib/`, like the migrations in `db/`.
 - A route that a provider adds, because `dox describe` does not show it.
 - Input that a closure reads, or that a service reads from the request.
-- SQL that comes from a parameter or from another function.
+- SQL that is all in a parameter, or that comes from another function.
+- `AuthMiddleware(optional: true)` on a group or a router. The audit finds it only in the call of the route.
 - A CORS origin that comes from a variable or from the environment.
 - `CORSConfig(enabled: false)` with CORS on for one route.
 

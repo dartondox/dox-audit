@@ -19,7 +19,13 @@ class AuditCommand extends Command {
   @override
   Future<void> run(List<String> args) async {
     if (!File('lib/config/audit.dart').existsSync()) {
-      exitCode = await Audit().run(args);
+      try {
+        exitCode = await Audit().run(args);
+      } catch (error, stack) {
+        // 1 means findings, so a bug must not give 1
+        stderr.writeln('$error\n$stack');
+        exitCode = 2;
+      }
       return;
     }
     // a package can not import the config of the app, so a script does

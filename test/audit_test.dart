@@ -117,6 +117,35 @@ void main() {
     });
   });
 
+  test('write-auth: a class with an auth middleware as grandparent', () {
+    AuditApp app = AuditApp(
+      routes: <AuditRoute>[
+        route('POST', 'store', <String>['B']),
+      ],
+      sources: <DartSource>[
+        DartSource(
+          'lib/b.dart',
+          'class B extends A {}\nclass A implements IAuthMiddleware {}',
+        ),
+      ],
+    );
+    expect(only(const WriteAuthRule(), app), isEmpty);
+  });
+
+  test('write-auth: an optional auth middleware is not enough', () {
+    AuditApp app = AuditApp(
+      sources: <DartSource>[
+        DartSource(
+          'lib/r.dart',
+          "r() {\nRoute.post('/', [AuthMiddleware(optional: true), c]);\n"
+              "Route.post('/', [AuthMiddleware(), c]);\n"
+              "Route.get('/', [AuthMiddleware(optional: true), c]);\n}",
+        ),
+      ],
+    );
+    expect(only(const WriteAuthRule(), app).single.line, 2);
+  });
+
   group('hidden-secret', () {
     List<AuditFinding> check(AuditModel model, [String code = '']) {
       return only(
@@ -148,6 +177,13 @@ void main() {
       expect(check(model(visible: <String>['api_token'])), hasLength(1));
     });
 
+    test('a name in another method does not count as hidden', () {
+      expect(
+        check(model(hidden: null), "f(m) => m['api_token'];\n"),
+        hasLength(1),
+      );
+    });
+
     test('a calculated list must name the column', () {
       expect(check(model(hidden: null)), hasLength(1));
       expect(
@@ -165,6 +201,42 @@ void main() {
         body("store(DoxRequest req) => int.parse(req.input('a'));"),
         hasLength(1),
       );
+    });
+
+    test('knows each type of the request', () {
+      expect(body("store(IDoxRequest r) => r.input('a');"), hasLength(1));
+      expect(body("store(r) => r.input('a');"), hasLength(1));
+    });
+
+    test('a parse of one field is not a validation', () {
+      expect(
+        body("store(DoxRequest r) => f(r.all(), Decimal.parse(r.input('a')));"),
+        hasLength(1),
+      );
+      expect(body('store(DoxRequest r) => s.parse(r.all());'), isEmpty);
+    });
+
+    test('reads a method of a parent class or a mixin', () {
+      for (String code in <String>[
+        'class PostController extends B {}|class B {@}',
+        'class PostController with B {}|mixin B {@}',
+      ]) {
+        List<String> files = code
+            .replaceFirst('@', "store(DoxRequest r) => r.input('a');")
+            .split('|');
+        AuditApp app = AuditApp(
+          routes: <AuditRoute>[route('POST', 'store')],
+          sources: <DartSource>[
+            DartSource(controllerFile, files.first),
+            DartSource('lib/b.dart', files.last),
+          ],
+        );
+        expect(
+          only(const BodyValidationRule(), app).single.file,
+          'lib/b.dart',
+          reason: code,
+        );
+      }
     });
 
     test('accepts a DTO, a validate call and no input', () {
@@ -197,6 +269,67 @@ void main() {
       expect(sql("db.query('select * from \$t');"), isEmpty);
       expect(sql("search.query('cats \$p');"), isEmpty);
       expect(sql("q.selectRaw('a, ' 'b');"), isEmpty);
+    });
+  });
+
+  group('raw-sql, from the review', () {
+    test('checks rawQuery', () {
+      expect(sql("q.rawQuery('select * from a where id = \$p');"), <int>[3]);
+    });
+
+    test('finds a value in ??, a ternary, a cast and parentheses', () {
+      for (String part in <String>[
+        "'n = \${p.a ?? ''}'",
+        "'n = ' + (p.a ?? '')",
+        "'\${p.b ? p.a : 'id'} desc'",
+        "'id = ' + (p)",
+        "'id = ' + (p.a as String)",
+      ]) {
+        expect(sql('q.whereRaw($part);'), <int>[3], reason: part);
+      }
+    });
+
+    test('finds input of the request that is the whole SQL', () {
+      expect(sql("q.orderByRaw(p.input('sort'));"), <int>[3]);
+      expect(sql("var s = p.input('a') as String;\nq.orderByRaw(s);"), <int>[
+        4,
+      ]);
+      expect(sql('q.orderByRaw(p);'), isEmpty);
+    });
+
+    test('accepts text that is always the same', () {
+      expect(
+        sql("final c = 'id, name';\ndb.query('select \$c from a');"),
+        isEmpty,
+      );
+      expect(
+        sql("var s = 'select 1';\ns = s + ' limit 1';\ndb.query(s);"),
+        isEmpty,
+      );
+      AuditApp app = AuditApp(
+        sources: <DartSource>[
+          DartSource('lib/t.dart', "class T { static const String u = 'u'; }"),
+          DartSource(
+            'lib/a.dart',
+            "final String t = 'users';\n"
+                "f() { q.whereRaw('\${T.u} = \$t'); }",
+          ),
+        ],
+      );
+      expect(only(const RawSqlRule(), app), isEmpty);
+    });
+
+    test('a parameter wins over a const with the same name', () {
+      AuditApp app = AuditApp(
+        sources: <DartSource>[
+          DartSource(
+            'lib/a.dart',
+            "class A { static const String id = 'id'; }\n"
+                "f(id) => q.whereRaw('id = \$id');",
+          ),
+        ],
+      );
+      expect(only(const RawSqlRule(), app), hasLength(1));
     });
   });
 
@@ -281,6 +414,19 @@ void main() {
       expect(ids(const AuditConfig(), code('raw-sql')), <String>['raw-sql']);
       expect(ids(const AuditConfig(), code('raw-sql-x')), hasLength(2));
     });
+
+    test('a comment after code is only for its own line', () {
+      AuditApp app = AuditApp(
+        sources: <DartSource>[
+          DartSource(
+            'lib/a.dart',
+            "f(p) {\nq.whereRaw('\$p'); // dox-audit: ignore raw-sql\n"
+                "q.whereRaw('\$p');\n}",
+          ),
+        ],
+      );
+      expect(ids(const AuditConfig(), app), hasLength(1));
+    });
   });
 
   group('run', () {
@@ -335,6 +481,38 @@ void main() {
           (jsonDecode(out) as Map<String, dynamic>)['findings']
               as List<dynamic>;
       expect((found.single as Map<String, dynamic>)['route'], 'POST /a');
+    });
+
+    test('gives 2 when the generated files are old', () async {
+      var (int code, _, String err) = await run(<String, Object?>{
+        'dox': <String, Object?>{'stale': true},
+        'routes': <Object?>[],
+        'models': <Object?>[],
+      });
+      expect(code, 2);
+      expect(err, contains('did not run'));
+    });
+
+    test('a controller that is not known is never a silent pass', () async {
+      Map<String, Object?> json = <String, Object?>{
+        'routes': <Object?>[
+          <String, Object?>{
+            'method': 'POST',
+            'path': '/a',
+            'handler': 'store',
+            'middleware': <String>['AuthMiddleware'],
+          },
+        ],
+        'models': <Object?>[],
+      };
+      expect((await run(json)).$1, 2);
+      File('lib/generated/openapi.g.dart').createSync(recursive: true);
+      var (int code, String out, String err) = await run(json, <String>[
+        '--json',
+      ]);
+      expect(code, 0);
+      expect(out, contains('"unchecked":["POST /a"]'));
+      expect(err, contains('could not check POST /a'));
     });
 
     test('gives 2 when a part of the app did not load', () async {

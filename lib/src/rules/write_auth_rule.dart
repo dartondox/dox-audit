@@ -1,4 +1,5 @@
 import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
 
 import '../audit_app.dart';
 import '../audit_finding.dart';
@@ -44,6 +45,19 @@ class WriteAuthRule extends AuditRule {
         route: route.label,
       );
     }
+    for (DartSource source in app.sources) {
+      _OptionalAuthVisitor visitor = _OptionalAuthVisitor();
+      source.unit.accept(visitor);
+      for (AstNode call in visitor.found) {
+        yield AuditFinding(
+          rule: id,
+          message: 'The auth middleware of this write route is optional.',
+          fix: 'Use AuthMiddleware() with no `optional: true`.',
+          file: source.path,
+          line: source.lineAt(call.offset),
+        );
+      }
+    }
   }
 
   bool _hasAuth(AuditRoute route, Set<String> names) {
@@ -54,21 +68,53 @@ class WriteAuthRule extends AuditRule {
     return false;
   }
 
-  /// the classes of the app that say that they are an auth middleware
-  Iterable<String> _ownClasses(AuditApp app) sync* {
-    for (DartSource source in app.sources) {
-      for (ClassDeclaration type in source.classes) {
-        List<NamedType> parents = <NamedType>[
-          ?type.extendsClause?.superclass,
-          ...?type.implementsClause?.interfaces,
-        ];
-        for (NamedType parent in parents) {
-          String name = parent.name.lexeme;
-          if (name == 'IAuthMiddleware' || name == 'AuthMiddleware') {
-            yield type.namePart.typeName.lexeme;
+  /// The classes of the app that are an auth middleware, also through a
+  /// parent class of the app.
+  Set<String> _ownClasses(AuditApp app) {
+    Set<String> names = <String>{'IAuthMiddleware', 'AuthMiddleware'};
+    int before = 0;
+    while (names.length != before) {
+      before = names.length;
+      for (DartSource source in app.sources) {
+        for (ClassDeclaration type in source.classes) {
+          for (NamedType parent in <NamedType>[
+            ?type.extendsClause?.superclass,
+            ...?type.implementsClause?.interfaces,
+          ]) {
+            if (names.contains(parent.name.lexeme)) {
+              names.add(type.namePart.typeName.lexeme);
+            }
           }
         }
       }
     }
+    return names;
+  }
+}
+
+/// Finds `Route.post(..., [AuthMiddleware(optional: true), ...])`. The
+/// middleware of a group is not in the call, so it is not found.
+class _OptionalAuthVisitor extends RecursiveAstVisitor<void> {
+  final List<AstNode> found = <AstNode>[];
+
+  static final RegExp _optional = RegExp(
+    r'\bAuthMiddleware\([^()]*\boptional: true|\.asOptional\(',
+  );
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    Expression? target = node.target;
+    if (target is SimpleIdentifier &&
+        target.name == 'Route' &&
+        const <String>{
+          'post',
+          'put',
+          'patch',
+          'delete',
+        }.contains(node.methodName.name) &&
+        _optional.hasMatch(node.argumentList.toSource())) {
+      found.add(node);
+    }
+    super.visitMethodInvocation(node);
   }
 }
