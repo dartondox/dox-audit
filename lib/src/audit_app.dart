@@ -60,7 +60,8 @@ class AuditApp {
     MethodDeclaration? own = DartSource.methodIn(type.body.members, name);
     if (own != null) return own;
     for (NamedType parent in <NamedType>[
-      ...?type.withClause?.mixinTypes,
+      // the last mixin wins
+      ...?type.withClause?.mixinTypes.reversed,
       ?type.extendsClause?.superclass,
     ]) {
       String parentName = parent.name.lexeme;
@@ -94,6 +95,22 @@ class AuditApp {
     return file == null || file.path != route.file
         ? null
         : file.lineAt(method!.name.offset);
+  }
+
+  /// The routes that can answer a write, but `dox describe` does not show
+  /// if they do: `Route.mount`, and `Route.fallback` with `when`.
+  List<AuditRoute> get unknownWrites {
+    bool hasWhen = false;
+    for (DartSource source in sources) {
+      if (RegExp(r'\bRoute\s*\.fallback\b[^;]*\bwhen:').hasMatch(source.text)) {
+        hasWhen = true;
+      }
+    }
+    return <AuditRoute>[
+      for (AuditRoute route in routes)
+        if (route.method == 'MOUNT' || route.method == 'FALLBACK' && hasWhen)
+          route,
+    ];
   }
 
   /// The write routes with a named handler whose code is not known. The

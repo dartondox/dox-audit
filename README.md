@@ -29,7 +29,7 @@ lib/app/http/controllers/post.controller.dart:27  [write-auth] POST /api/posts h
 
 Run `dox build_runner:build` before the audit, also in CI.
 
-Use `dox audit --json` to get the result as JSON. `unchecked` lists the write routes whose controller code was not found. The `body-validation` rule could not check these routes.
+Use `dox audit --json` to get the result as JSON. `unchecked` lists the routes that a rule could not check. These are the write routes whose controller code was not found, each `Route.mount`, and `Route.fallback` with `when`. Check these routes yourself.
 
 ## Rules
 
@@ -63,6 +63,10 @@ To ignore one line of code, put a comment at its end, or alone on the line above
 // dox-audit: ignore raw-sql
 query.orderByRaw('$column desc');
 ```
+
+If a call has many lines, put the comment at the line of the method name, like `.orderByRaw(`.
+
+A comment on a controller method does not ignore `write-auth`, because one method can have many routes. Use `ignore` in the config for a route.
 
 ## Write your own rule
 
@@ -101,6 +105,7 @@ A result with no problems does not prove that the app is safe. The audit does no
 - A route that a provider adds, because `dox describe` does not show it.
 - Input that a closure reads, or that a service reads from the request.
 - SQL that is all in a parameter, or that comes from another function.
+- SQL that starts with an unusual word, in a method like `query()` that other classes can also have.
 - `AuthMiddleware(optional: true)` on a group or a router. The audit finds it only in the call of the route.
 - A CORS origin that comes from a variable or from the environment.
 - `CORSConfig(enabled: false)` with CORS on for one route.

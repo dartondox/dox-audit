@@ -37,10 +37,11 @@ class AuditCommand extends Command {
       script.path,
       ...args,
     ], mode: ProcessStartMode.inheritStdio);
-    int code = await process.exitCode;
-    // 1 means findings. A script that does not compile gives 254 or 255.
-    exitCode = code == 0 || code == 1 ? code : 2;
+    exitCode = codeOf(await process.exitCode);
   }
+
+  /// 1 means findings. A script that does not compile gives 254 or 255.
+  static int codeOf(int code) => code == 0 || code == 1 ? code : 2;
 
   static String scriptSource(String app) {
     return '''

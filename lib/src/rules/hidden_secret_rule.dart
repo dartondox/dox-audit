@@ -31,7 +31,9 @@ class HiddenSecretRule extends AuditRule {
         yield AuditFinding(
           rule: id,
           message:
-              '${model.name}.${field.name} is in the JSON of the model, and '
+              '${model.name}.${field.name} '
+              '${model.visible == null ? 'can be' : 'is'} in the JSON of the '
+              'model, and '
               'its name looks like a secret.',
           // the ORM compares `hidden` with the column, not the field name
           fix: "Add '${field.column}' to the `hidden` list of ${model.name}.",

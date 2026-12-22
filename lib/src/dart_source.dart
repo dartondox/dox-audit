@@ -60,6 +60,16 @@ class DartSource {
     return null;
   }
 
+  /// The members of a class, mixin or enum. Null for another node.
+  static List<ClassMember>? membersOf(AstNode? node) {
+    return switch (node) {
+      ClassDeclaration() => node.body.members,
+      MixinDeclaration() => node.body.members,
+      EnumDeclaration() => node.body.members,
+      _ => null,
+    };
+  }
+
   static MethodDeclaration? methodIn(
     Iterable<ClassMember> members,
     String name,

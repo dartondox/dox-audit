@@ -51,11 +51,11 @@ class Audit {
       return 2;
     }
     List<AuditFinding> findings;
-    List<AuditRoute> unknown;
+    Map<String, String> unknown = <String, String>{};
     try {
       AuditApp app = await _read();
-      unknown = app.unknownHandlers;
       findings = check(app);
+      _addUnknown(app, unknown);
     } on AuditException catch (error) {
       _err.writeln(error);
       return 2;
@@ -64,19 +64,35 @@ class Audit {
       _out.writeln(
         jsonEncode(<String, Object?>{
           'findings': findings,
-          'unchecked': <String>[for (AuditRoute route in unknown) route.label],
+          'unchecked': unknown.keys.toList(),
         }),
       );
     } else {
       _out.writeln(text(findings));
     }
-    for (AuditRoute route in unknown) {
-      _err.writeln(
-        'body-validation could not check ${route.label}: the code of '
-        '${route.handler} was not found.',
-      );
-    }
+    unknown.values.forEach(_err.writeln);
     return findings.isEmpty ? 0 : 1;
+  }
+
+  /// Puts the routes that a rule could not check in [unknown], with a line
+  /// that says why.
+  void _addUnknown(AuditApp app, Map<String, String> unknown) {
+    if (!config.disabled.contains('write-auth')) {
+      for (AuditRoute route in app.unknownWrites) {
+        if (_ignoresRoute('write-auth', route.label)) continue;
+        unknown[route.label] =
+            'write-auth could not check ${route.label}: it can answer a '
+            'write, but the audit does not know if it needs auth.';
+      }
+    }
+    if (!config.disabled.contains('body-validation')) {
+      for (AuditRoute route in app.unknownHandlers) {
+        if (_ignoresRoute('body-validation', route.label)) continue;
+        unknown[route.label] =
+            'body-validation could not check ${route.label}: the code of '
+            '${route.handler} was not found.';
+      }
+    }
   }
 
   /// The findings of every rule that is on, without the ignored ones.
@@ -130,14 +146,20 @@ class Audit {
   }
 
   bool _isIgnored(AuditApp app, AuditFinding finding) {
-    for (AuditIgnore ignore in config.ignore) {
-      if (ignore.rule == finding.rule && ignore.route == finding.route) {
-        return true;
-      }
-    }
+    if (_ignoresRoute(finding.rule, finding.route)) return true;
+    // One method can have many routes. A comment there would also hide a
+    // route that somebody adds later.
+    if (finding.rule == 'write-auth' && finding.route != null) return false;
     DartSource? source = app.source(finding.file);
     int? line = finding.line;
     return source != null && line != null && source.ignores(finding.rule, line);
+  }
+
+  bool _ignoresRoute(String rule, String? route) {
+    for (AuditIgnore ignore in config.ignore) {
+      if (ignore.rule == rule && ignore.route == route) return true;
+    }
+    return false;
   }
 
   /// The findings for a person.

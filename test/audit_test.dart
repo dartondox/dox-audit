@@ -146,6 +146,65 @@ void main() {
     expect(only(const WriteAuthRule(), app).single.line, 2);
   });
 
+  test('write-auth: finds the optional middleware in each write route', () {
+    int count(String call) {
+      return only(
+        const WriteAuthRule(authMiddleware: <String>['Mine']),
+        AuditApp(
+          sources: <DartSource>[DartSource('lib/r.dart', 'r() { $call; }')],
+        ),
+      ).length;
+    }
+
+    for (String name in <String>['post', 'put', 'patch', 'delete', 'any']) {
+      expect(
+        count("Route.$name('/', [AuthMiddleware(optional: true), c])"),
+        1,
+        reason: name,
+      );
+    }
+    for (String auth in <String>[
+      'AuthMiddleware(guard: g(), optional: true)',
+      'const AuthMiddleware(optional: true)',
+      'AuthMiddleware(optional: a)',
+      'AuthMiddleware().asOptional()',
+    ]) {
+      expect(count("Route.post('/', [$auth, c])"), 1, reason: auth);
+      for (String other in <String>["Can('x')", "HasRole('x')", 'Mine()']) {
+        expect(count("Route.post('/', [$auth, $other, c])"), 0, reason: other);
+      }
+    }
+    expect(count("Route.post('/', [AuthMiddleware(optional: false), c])"), 0);
+    String list = "'/', [AuthMiddleware(optional: true), c]";
+    expect(count("Route.match(['GET', 'POST'], $list)"), 1);
+    expect(count("Route.match(['GET'], $list)"), 0);
+    expect(count('Route.match(methods, $list)'), 1);
+  });
+
+  test('write-auth: knows the middleware of Dox and its subclasses', () {
+    for (String name in <String>[...WriteAuthRule.known, 'Mine', 'A', 'B']) {
+      AuditApp app = AuditApp(
+        routes: <AuditRoute>[
+          route('POST', 'store', <String>[name]),
+        ],
+        sources: <DartSource>[
+          DartSource(
+            'lib/m.dart',
+            'class A extends HasRole {}\nclass B extends Mine {}',
+          ),
+        ],
+      );
+      expect(
+        only(const WriteAuthRule(authMiddleware: <String>['Mine']), app),
+        isEmpty,
+        reason: name,
+      );
+    }
+    expect(WriteAuthRule.known, <String>[
+      'AuthMiddleware', 'Can', 'HasRole', 'ValidateSignature', //
+    ]);
+  });
+
   group('hidden-secret', () {
     List<AuditFinding> check(AuditModel model, [String code = '']) {
       return only(
@@ -175,6 +234,38 @@ void main() {
     test('visible leaves the field out', () {
       expect(check(model(visible: <String>['author'])), isEmpty);
       expect(check(model(visible: <String>['api_token'])), hasLength(1));
+    });
+
+    test('knows the names of secrets', () {
+      List<AuditFinding> named(String name) {
+        return only(
+          const HiddenSecretRule(),
+          AuditApp(
+            models: <AuditModel>[
+              AuditModel(
+                name: 'U',
+                file: 'lib/u.dart',
+                fields: <AuditField>[
+                  AuditField(name: name, column: name, type: 'String'),
+                ],
+              ),
+            ],
+          ),
+        );
+      }
+
+      for (String name in <String>[
+        'password', 'passwd', 'pwd', 'passcode', 'passphrase', 'secret', //
+        'token', 'otp', 'credential', 'api_key', 'apikey', 'private_key',
+        'credentials', 'password_hash',
+      ]) {
+        expect(named(name), hasLength(1), reason: name);
+      }
+      expect(named('token_type'), isEmpty);
+    });
+
+    test('says when the list of visible fields is not known', () {
+      expect(check(model(visible: null)).single.message, contains('can be in'));
     });
 
     test('a name in another method does not count as hidden', () {
@@ -214,6 +305,77 @@ void main() {
         hasLength(1),
       );
       expect(body('store(DoxRequest r) => s.parse(r.all());'), isEmpty);
+    });
+
+    test('only a check of all the input is a validation', () {
+      for (String code in <String>[
+        "DateFormat('y').parse(r.input('d')); f(r.all());",
+        "var d = r.input('d'); DateFormat('y').parse(d); f(r.all());",
+        'f(r.all()); token.validate();',
+      ]) {
+        expect(body('store(DoxRequest r) { $code }'), hasLength(1));
+      }
+      for (String code in <String>[
+        'var d = r.all(); s.safeParse(d);',
+        'var d = await r.body as Map; s.parse(d);',
+        'var b = SavePost.fromMap(r.all()); b.validate();',
+        's.validateMap(r.only([1]));',
+        'r.validateSchema(s); f(r.all());',
+      ]) {
+        expect(body('store(DoxRequest r) { $code }'), isEmpty, reason: code);
+      }
+    });
+
+    test('finds each way to read the input', () {
+      for (String code in <String>[
+        'f(r.query);',
+        'f(r.requestBody.map);',
+        "r..all()..input('a');",
+        'final q = r; f(q.all());',
+        'var {"a": a} = r.body;',
+        "r.file('a');",
+      ]) {
+        expect(
+          body('store(DoxRequest r) { $code }'),
+          hasLength(1),
+          reason: code,
+        );
+      }
+    });
+
+    test('reads the methods of the class that get the request', () {
+      expect(
+        body(
+          'store(DoxRequest r) => _save(r);\n_save(DoxRequest q) => f(q.all());',
+        ).single.line,
+        3,
+      );
+      expect(
+        body(
+          'store(DoxRequest r) { _check(r); f(r.all()); }\n'
+          '_check(DoxRequest q) => q.validate<A>();',
+        ),
+        isEmpty,
+      );
+      expect(
+        body('store(DoxRequest r) => again(r);\nagain(r) => again(r);'),
+        isEmpty,
+      );
+    });
+
+    test('the last mixin wins', () {
+      AuditApp app = AuditApp(
+        routes: <AuditRoute>[route('POST', 'store')],
+        sources: <DartSource>[
+          DartSource(
+            controllerFile,
+            'class PostController with A, B {}\n'
+            'mixin A { store(DoxRequest r) => 1; }\n'
+            'mixin B { store(DoxRequest r) => r.all(); }',
+          ),
+        ],
+      );
+      expect(only(const BodyValidationRule(), app).single.line, 3);
     });
 
     test('reads a method of a parent class or a mixin', () {
@@ -333,6 +495,107 @@ void main() {
     });
   });
 
+  group('raw-sql, second review', () {
+    /// how many findings [code] has, with [other] files
+    int count(String code, [String other = '']) {
+      return only(
+        const RawSqlRule(),
+        AuditApp(
+          sources: <DartSource>[
+            DartSource('lib/a.dart', code),
+            DartSource('lib/b.dart', other),
+          ],
+        ),
+      ).length;
+    }
+
+    test('checks each method that gets SQL', () {
+      for (String name in <String>[
+        'rawQuery', 'whereRaw', 'orWhereRaw', 'havingRaw', 'orHavingRaw', //
+        'selectRaw', 'orderByRaw', 'groupByRaw', 'joinRaw', 'leftJoinRaw',
+        'rightJoinRaw', 'query', 'queryRows', 'execute', 'stream', 'streamRows',
+      ]) {
+        expect(sql("q.$name('select \$p');"), hasLength(1), reason: name);
+      }
+    });
+
+    test('checks each kind of statement', () {
+      for (String start in <String>[
+        'select ', 'insert ', 'update ', 'delete ', 'with ', 'alter ', //
+        'create ', 'drop ', 'truncate ', 'call ', 'set ', 'explain ',
+        'replace ', 'merge ', '(select ', '/* a */ select ',
+        r'-- a\nselect ',
+      ]) {
+        expect(sql("q.query('$start\$p');"), hasLength(1), reason: start);
+      }
+    });
+
+    test('finds a variable that is the whole text and a part', () {
+      expect(sql("q.orderByRaw(p.a ? p : '\$p desc');"), hasLength(1));
+      expect(count("f(c, a) => q.orderByRaw(a ? c : '\$c desc');"), 1);
+      expect(sql("var w = p;\nw = 'a = \$p';\nq.whereRaw(w);"), hasLength(1));
+    });
+
+    test('finds a value in text that other methods build', () {
+      for (String code in <String>[
+        "var s = StringBuffer('select 1');\ns.write(' \$p');\nq.query(s.toString());",
+        "q.query((StringBuffer('select 1')..write(p)).toString());",
+        "q.query('select \$p'.trim());",
+        "q.query(['select 1', 'where \$p'].join(' '));",
+        "var l = <String>[];\nl.add('a = \$p');\nq.whereRaw(l.join(' and '));",
+        "q.whereRaw('a = %'.replaceAll('%', p));",
+        "var b = p.body;\nq.orderByRaw(b['sort']);",
+        "var m = {'a': 'b'};\nm['a'] = p;\nq.orderByRaw('\${m['a']} desc');",
+      ]) {
+        expect(sql(code), hasLength(1), reason: code);
+      }
+    });
+
+    test('accepts fixed text from other places', () {
+      String select = "f() => db.query('select * from \$t');";
+      expect(count(select, "const String t = 'users';"), 0);
+      expect(count("class R { String get t => 'users'; $select }"), 0);
+      expect(
+        count('class R extends B { $select }', "class B { final t = 'u'; }"),
+        0,
+      );
+      expect(
+        count(
+          "import 'b.dart' as c;\n"
+              "f() => db.query('select \${c.t} \${c.T.u}');",
+          "const t = 'a'; class T { static const u = 'users'; }",
+        ),
+        0,
+      );
+      for (String type in <String>[
+        "class T { static final String u = 'users'; }",
+        "mixin T { static const String u = 'users'; }",
+        "enum T { a; static const String u = 'users'; }",
+      ]) {
+        expect(count("f() => q.whereRaw('a = \${T.u}');", type), 0);
+      }
+      expect(
+        count("f() => q.whereRaw('a = \${S.on.name}');", 'enum S { on }'),
+        0,
+      );
+      expect(sql("q.orderByRaw(const {'a': 'b'}[p] ?? 'id');"), isEmpty);
+      expect(sql("q.whereRaw(['a', 'b'].join(' and '));"), isEmpty);
+    });
+
+    test('a value with the name of a fixed text is not fixed', () {
+      String field =
+          'class B { B(this.c); final String c; '
+          "f() => q.orderByRaw('\$c desc'); }";
+      expect(count("class A { final String c = 'id'; } $field"), 1);
+      expect(count(field, "const String c = 'id';"), 1);
+      expect(
+        count("f() => q.whereRaw('a = \${T.u}');", 'class T { static var u; }'),
+        1,
+      );
+      expect(count("f() => q.whereRaw('a = \$t');", 'final t = read();'), 1);
+    });
+  });
+
   group('cors-origin', () {
     test('finds an origin that is always *', () {
       expect(cors("origin: '*'"), hasLength(1));
@@ -413,6 +676,20 @@ void main() {
 
       expect(ids(const AuditConfig(), code('raw-sql')), <String>['raw-sql']);
       expect(ids(const AuditConfig(), code('raw-sql-x')), hasLength(2));
+    });
+
+    test('a comment on a method does not hide its routes', () {
+      AuditApp app = AuditApp(
+        routes: <AuditRoute>[route('POST', 'store')],
+        sources: <DartSource>[
+          DartSource(
+            controllerFile,
+            'class PostController {\n// dox-audit: ignore write-auth\n'
+            'store() {}\n}',
+          ),
+        ],
+      );
+      expect(ids(const AuditConfig(), app), <String>['write-auth']);
     });
 
     test('a comment after code is only for its own line', () {
@@ -513,6 +790,59 @@ void main() {
       expect(code, 0);
       expect(out, contains('"unchecked":["POST /a"]'));
       expect(err, contains('could not check POST /a'));
+    });
+
+    test('says which routes can answer a write', () async {
+      Map<String, Object?> json = <String, Object?>{
+        'routes': <Object?>[
+          for (String method in <String>['MOUNT', 'FALLBACK'])
+            <String, Object?>{
+              'method': method,
+              'path': '/a',
+              'handler': 'Closure',
+              'middleware': <String>[],
+            },
+        ],
+        'models': <Object?>[],
+      };
+      File file = File('lib/r.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('r() { Route.fallback(c); }');
+      var (int code, String out, _) = await run(json, <String>['--json']);
+      expect(code, 0);
+      expect(out, contains('"unchecked":["MOUNT /a"]'));
+      file.writeAsStringSync('r() { Route.fallback(c, when: isPost); }');
+      expect((await run(json)).$3, contains('could not check FALLBACK /a'));
+    });
+
+    test('a file that is newer than the generated files gives 2', () async {
+      Map<String, Object?> json = <String, Object?>{
+        'dox': <String, Object?>{'stale': true},
+        'routes': <Object?>[],
+        'models': <Object?>[],
+      };
+      DateTime now = DateTime.now();
+      void write(String path, Duration age) {
+        File(path)
+          ..createSync(recursive: true)
+          ..setLastModifiedSync(now.subtract(age));
+      }
+
+      write('lib/generated/openapi.g.dart', const Duration(hours: 2));
+      write('lib/a.dart', const Duration(hours: 3));
+      write('lib/config/audit.dart', Duration.zero);
+      expect((await run(json)).$1, 0);
+      write('lib/a.dart', const Duration(hours: 1));
+      expect((await run(json)).$1, 2);
+    });
+
+    test('the command gives the exit code of the audit', () async {
+      addTearDown(() => exitCode = 0);
+      await AuditCommand().run(<String>['--nope']);
+      expect(exitCode, 2);
+      expect(AuditCommand.codeOf(0), 0);
+      expect(AuditCommand.codeOf(1), 1);
+      expect(AuditCommand.codeOf(254), 2);
     });
 
     test('gives 2 when a part of the app did not load', () async {

@@ -17,7 +17,7 @@ class RawSqlRule extends AuditRule {
 
   @override
   Iterable<AuditFinding> check(AuditApp app) sync* {
-    Set<String> constants = _constants(app);
+    Map<String, List<VariableDeclaration>> constants = _constants(app);
     for (DartSource source in app.sources) {
       _SqlVisitor visitor = _SqlVisitor(constants);
       source.unit.accept(visitor);
@@ -36,22 +36,56 @@ class RawSqlRule extends AuditRule {
     }
   }
 
-  Set<String> _constants(AuditApp app) {
-    return <String>{
-      for (DartSource source in app.sources)
-        for (ClassDeclaration type in source.classes)
-          for (ClassMember member in type.body.members)
-            if (member is FieldDeclaration && member.fields.isConst)
-              for (VariableDeclaration field in member.fields.variables)
-                '${type.namePart.typeName.lexeme}.${field.name.lexeme}',
-    };
+  /// The fixed values of the app: `Class.name`, and `name` for a value that
+  /// is not in a class.
+  Map<String, List<VariableDeclaration>> _constants(AuditApp app) {
+    Map<String, List<VariableDeclaration>> all =
+        <String, List<VariableDeclaration>>{};
+    for (DartSource source in app.sources) {
+      for (CompilationUnitMember item in source.unit.declarations) {
+        if (item is TopLevelVariableDeclaration) {
+          _addFixed(all, '', item.variables);
+          continue;
+        }
+        String? type = switch (item) {
+          ClassDeclaration() => item.namePart.typeName.lexeme,
+          MixinDeclaration() => item.name.lexeme,
+          EnumDeclaration() => item.namePart.typeName.lexeme,
+          _ => null,
+        };
+        if (item is EnumDeclaration) {
+          all['$type.values'] = const <VariableDeclaration>[];
+        }
+        for (ClassMember member
+            in DartSource.membersOf(item) ?? const <ClassMember>[]) {
+          if (member is FieldDeclaration) {
+            _addFixed(all, '$type.', member.fields);
+          }
+        }
+      }
+    }
+    return all;
+  }
+
+  void _addFixed(
+    Map<String, List<VariableDeclaration>> all,
+    String prefix,
+    VariableDeclarationList list,
+  ) {
+    if (!list.isConst && !list.isFinal) return;
+    for (VariableDeclaration variable in list.variables) {
+      if (variable.initializer == null) continue;
+      (all['$prefix${variable.name.lexeme}'] ??= <VariableDeclaration>[]).add(
+        variable,
+      );
+    }
   }
 }
 
 class _SqlVisitor extends RecursiveAstVisitor<void> {
   _SqlVisitor(this.constants);
 
-  final Set<String> constants;
+  final Map<String, List<VariableDeclaration>> constants;
   final List<MethodInvocation> found = <MethodInvocation>[];
 
   /// these methods of dox_orm always get SQL
@@ -79,8 +113,12 @@ class _SqlVisitor extends RecursiveAstVisitor<void> {
   };
 
   static final RegExp _sql = RegExp(
-    r'^\s*(select|insert|update|delete|with|alter|create|drop|truncate|call)\s',
+    // a comment or `(` can be before the first word
+    r'^(?:\s|\(|--[^\n]*\n|/\*.*?\*/)*(?:select|insert|update|delete|with|alter|'
+    r'create|drop|truncate|call|set|explain|replace|merge|grant|revoke|'
+    r'refresh|notify)\s',
     caseSensitive: false,
+    dotAll: true,
   );
 
   @override
@@ -104,8 +142,8 @@ class _SqlText {
 
   final MethodInvocation call;
 
-  /// `Class.name` of each `static const` of the app
-  final Set<String> constants;
+  /// see [RawSqlRule._constants]
+  final Map<String, List<VariableDeclaration>> constants;
 
   /// the text that the code shows
   final StringBuffer start = StringBuffer();
@@ -117,8 +155,21 @@ class _SqlText {
 
   /// The members of a request that give the input of the client.
   static final RegExp _input = RegExp(
-    r'\.(input|all|only|header|cookie)\(|\.(body|query|param)\[',
+    r'\.(input|all|only|header|cookie)\(|\.(body|query|param)(\[|$)',
   );
+
+  /// the methods of a text or a list that keep the text
+  static const Set<String> _keeps = <String>{
+    'toString',
+    'trim',
+    'trimLeft',
+    'trimRight',
+    'toLowerCase',
+    'toUpperCase',
+    'replaceAll',
+    'replaceFirst',
+    'join',
+  };
 
   /// Reads [value]. With [isPart], it is a part of a longer text. A value
   /// that is the whole text can be SQL from another place, so it counts
@@ -153,12 +204,94 @@ class _SqlText {
         }
       case SimpleIdentifier():
         _addVariable(value.name, isPart);
-      case PrefixedIdentifier() when constants.contains(value.name):
+      case PrefixedIdentifier() || PropertyAccess()
+          when _addConstant(value.toSource(), isPart):
+        break;
+      case ListLiteral():
+        for (CollectionElement item in value.elements) {
+          // the parts of a text, for `join`
+          if (item is Expression) add(item, isPart: true);
+        }
+      case SetOrMapLiteral():
+        for (CollectionElement item in value.elements) {
+          if (item is MapLiteralEntry) add(item.value, isPart: isPart);
+        }
       case Literal():
         break;
+      case CascadeExpression():
+        add(value.target, isPart: isPart);
+        for (Expression section in value.cascadeSections) {
+          _writes(section).forEach(_addPart);
+        }
+      case MethodInvocation() when value.methodName.name == 'StringBuffer':
+        value.argumentList.arguments.whereType<Expression>().forEach(_addPart);
+      case MethodInvocation(:Expression target)
+          when _keeps.contains(value.methodName.name):
+        add(target, isPart: isPart);
+        if (value.methodName.name.startsWith('replace')) {
+          value.argumentList.arguments
+              .skip(1)
+              .whereType<Expression>()
+              .forEach(_addPart);
+        }
+      case IndexExpression(:Expression target)
+          when !_input.hasMatch(value.toSource()):
+        // a value of a fixed map is fixed
+        add(target, isPart: isPart);
       default:
         if (isPart || _input.hasMatch(value.toSource())) _addValue();
     }
+  }
+
+  void _addPart(Expression value) => add(value, isPart: true);
+
+  /// What `buffer.write(x)` or `list.add(x)` puts in the text.
+  static Iterable<Expression> _writes(Expression call) {
+    if (call is! MethodInvocation ||
+        !const <String>{
+          'write',
+          'writeln',
+          'writeAll',
+          'add',
+          'addAll',
+        }.contains(call.methodName.name)) {
+      return const <Expression>[];
+    }
+    return call.argumentList.arguments.take(1).whereType<Expression>();
+  }
+
+  /// Reads `Class.name`, `prefix.name`, `prefix.Class.name` or
+  /// `Enum.value.name`. Gives false when it is not a fixed value.
+  bool _addConstant(String source, bool isPart) {
+    List<String> names = source.split('.');
+    if (names.length == 3 &&
+        names.last == 'name' &&
+        constants.containsKey('${names.first}.values')) {
+      return true;
+    }
+    if (names.length > 1 && _isImportPrefix(names.first)) names.removeAt(0);
+    return names.length < 3 && _addFixed(constants[names.join('.')], isPart);
+  }
+
+  bool _isImportPrefix(String name) {
+    for (Directive directive in (call.root as CompilationUnit).directives) {
+      if (directive is ImportDirective && directive.prefix?.name == name) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _addFixed(List<VariableDeclaration>? fixed, bool isPart) {
+    for (VariableDeclaration variable
+        in fixed ?? const <VariableDeclaration>[]) {
+      bool before = hasValue;
+      // it has its own names
+      if (!_seen.add('$variable ${variable.offset} $isPart')) continue;
+      add(variable.initializer!, isPart: isPart);
+      if (variable.isConst) hasValue = before;
+    }
+    return fixed != null;
   }
 
   void _addValue() {
@@ -176,8 +309,52 @@ class _SqlText {
     }
   }
 
+  /// Reads a final field with a value, or a getter with a fixed text, of the
+  /// class of the call or its parents. Gives null when there is no such
+  /// member, and false when its value is not known.
+  bool? _addMember(String name, bool isPart) {
+    AstNode? type = call;
+    while (type != null && DartSource.membersOf(type) == null) {
+      type = type.parent;
+    }
+    for (ClassMember member
+        in DartSource.membersOf(type) ?? const <ClassMember>[]) {
+      if (member is FieldDeclaration) {
+        for (VariableDeclaration field in member.fields.variables) {
+          if (field.name.lexeme != name) continue;
+          if ((member.fields.isFinal || member.fields.isConst) &&
+              field.initializer != null) {
+            return _addFixed(<VariableDeclaration>[field], isPart);
+          }
+          // a constructor or a method gives the value
+          return false;
+        }
+      }
+      if (member is MethodDeclaration &&
+          member.isGetter &&
+          member.name.lexeme == name) {
+        FunctionBody body = member.body;
+        if (body is! ExpressionFunctionBody) return false;
+        add(body.expression, isPart: isPart);
+        return true;
+      }
+    }
+    if (type is! ClassDeclaration) return null;
+    // ponytail: only the direct parents, a fixed text higher up is a finding
+    for (NamedType parent in <NamedType>[
+      ?type.extendsClause?.superclass,
+      ...?type.withClause?.mixinTypes,
+    ]) {
+      if (_addFixed(constants['${parent.name.lexeme}.$name'], isPart)) {
+        return true;
+      }
+    }
+    return null;
+  }
+
   void _addVariable(String name, bool isPart) {
-    if (!_seen.add(name)) return;
+    // the same variable can be the whole text and a part of it
+    if (!_seen.add('$name $isPart')) return;
     // the outermost function also has the variables that a closure uses
     AstNode? function;
     for (AstNode? node = call; node != null; node = node.parent) {
@@ -186,10 +363,10 @@ class _SqlText {
     _ValueVisitor values = _ValueVisitor(name);
     function?.accept(values);
     if (values.isEmpty) {
-      // not a name of the function: a field or a variable of the file
-      _FixedVisitor fixed = _FixedVisitor(name);
-      call.root.accept(fixed);
-      values.values.addAll(fixed.values);
+      bool? member = _addMember(name, isPart);
+      if (member ?? false) return;
+      // not a name of the function or the class
+      if (member == null && _addFixed(constants[name], isPart)) return;
     }
     if (values.isUnknown || values.isEmpty) {
       if (isPart) _addValue();
@@ -245,33 +422,27 @@ class _ValueVisitor extends RecursiveAstVisitor<void> {
   }
 
   @override
+  void visitMethodInvocation(MethodInvocation node) {
+    Expression? target = node.realTarget;
+    if (target is SimpleIdentifier && target.name == name) {
+      added.addAll(_SqlText._writes(node));
+    }
+    super.visitMethodInvocation(node);
+  }
+
+  @override
   void visitAssignmentExpression(AssignmentExpression node) {
     Expression target = node.leftHandSide;
     if (target is SimpleIdentifier && target.name == name) {
       bool adds = node.operator.type == TokenType.PLUS_EQ;
       (adds ? added : values).add(node.rightHandSide);
     }
-    super.visitAssignmentExpression(node);
-  }
-}
-
-/// The value of a `const` or `final` of the file or of a class.
-class _FixedVisitor extends RecursiveAstVisitor<void> {
-  _FixedVisitor(this.name);
-
-  final String name;
-  final List<Expression> values = <Expression>[];
-
-  @override
-  void visitVariableDeclarationList(VariableDeclarationList node) {
-    // a local variable of another function has nothing to do with it
-    if ((node.isConst || node.isFinal) &&
-        node.parent is! VariableDeclarationStatement) {
-      for (VariableDeclaration variable in node.variables) {
-        Expression? value = variable.initializer;
-        if (variable.name.lexeme == name && value != null) values.add(value);
+    if (target is IndexExpression) {
+      Expression map = target.realTarget;
+      if (map is SimpleIdentifier && map.name == name) {
+        added.add(node.rightHandSide);
       }
     }
-    super.visitVariableDeclarationList(node);
+    super.visitAssignmentExpression(node);
   }
 }
