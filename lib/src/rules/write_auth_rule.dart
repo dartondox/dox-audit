@@ -75,19 +75,39 @@ class WriteAuthRule extends AuditRule {
     while (names.length != before) {
       before = names.length;
       for (DartSource source in app.sources) {
-        for (ClassDeclaration type in source.classes) {
-          for (NamedType parent in <NamedType>[
-            ?type.extendsClause?.superclass,
-            ...?type.implementsClause?.interfaces,
-          ]) {
-            if (names.contains(parent.name.lexeme)) {
-              names.add(type.namePart.typeName.lexeme);
-            }
+        for (CompilationUnitMember type in source.unit.declarations) {
+          var (String? name, List<NamedType?> parents) = switch (type) {
+            ClassDeclaration() => (
+              type.namePart.typeName.lexeme,
+              <NamedType?>[
+                type.extendsClause?.superclass,
+                ...?type.withClause?.mixinTypes,
+                ...?type.implementsClause?.interfaces,
+              ],
+            ),
+            ClassTypeAlias() => (
+              type.name.lexeme,
+              <NamedType?>[
+                type.superclass,
+                ...type.withClause.mixinTypes,
+                ...?type.implementsClause?.interfaces,
+              ],
+            ),
+            _ => (null, const <NamedType?>[]),
+          };
+          if (name == null || _optional.hasMatch(type.toSource())) continue;
+          for (NamedType? parent in parents) {
+            if (names.contains(parent?.name.lexeme)) names.add(name);
           }
         }
       }
     }
   }
+
+  /// a class that is always optional, or optional by default
+  static final RegExp _optional = RegExp(
+    r'\bsuper(\.\w+)?\([^;{]*\boptional: true\b|\boptional (=|=>) true\b',
+  );
 }
 
 /// Finds `Route.post(..., [AuthMiddleware(optional: true), ...])`, with no

@@ -52,6 +52,20 @@ class NoPutRule extends AuditRule {
   }
 }
 
+/// the findings of a POST route with the middleware `M`
+List<AuditFinding> _writeAuthOf(String code) {
+  return const WriteAuthRule()
+      .check(
+        AuditApp(
+          routes: <AuditRoute>[
+            route('POST', 'store', <String>['M']),
+          ],
+          sources: <DartSource>[DartSource('lib/m.dart', code)],
+        ),
+      )
+      .toList();
+}
+
 void main() {
   List<AuditFinding> only(AuditRule rule, AuditApp app) {
     return rule.check(app).toList();
@@ -257,11 +271,16 @@ void main() {
       for (String name in <String>[
         'password', 'passwd', 'pwd', 'passcode', 'passphrase', 'secret', //
         'token', 'otp', 'credential', 'api_key', 'apikey', 'private_key',
-        'credentials', 'password_hash',
+        'credentials', 'password_hash', 'encryption_key', 'access_key',
+        'signing_key', 'recovery_codes', 'access_token2',
       ]) {
         expect(named(name), hasLength(1), reason: name);
       }
-      expect(named('token_type'), isEmpty);
+      for (String name in <String>[
+        'token_type', 'token_name', 'password_reset_url', 'token_expires_in', //
+      ]) {
+        expect(named(name), isEmpty, reason: name);
+      }
     });
 
     test('says when the list of visible fields is not known', () {
@@ -279,6 +298,10 @@ void main() {
       expect(check(model(hidden: null)), hasLength(1));
       expect(
         check(model(hidden: null), "User() { hidden = ['api_token']; }\n"),
+        isEmpty,
+      );
+      expect(
+        check(model(hidden: null), "get hidden => ['api_token', ...x];\n"),
         isEmpty,
       );
     });
@@ -334,6 +357,9 @@ void main() {
         'final q = r; f(q.all());',
         'var {"a": a} = r.body;',
         "r.file('a');",
+        "r.integer('a');",
+        "r.boolean('a');",
+        "r.except(['a']);",
       ]) {
         expect(
           body('store(DoxRequest r) { $code }'),
@@ -359,6 +385,68 @@ void main() {
       );
       expect(
         body('store(DoxRequest r) => again(r);\nagain(r) => again(r);'),
+        isEmpty,
+      );
+    });
+
+    test('follows the request to each helper of the app', () {
+      List<AuditFinding> check(String store, String help) {
+        return only(
+          const BodyValidationRule(),
+          AuditApp(
+            routes: <AuditRoute>[route('POST', 'store')],
+            sources: <DartSource>[
+              DartSource(
+                controllerFile,
+                'class PostController extends B {\n$store\n}',
+              ),
+              DartSource('lib/b.dart', help),
+            ],
+          ),
+        );
+      }
+
+      Map<String, String> calls = <String, String>{
+        'save(req: r)': 'class B { save({DoxRequest req}) => @; }',
+        'save(r)': 'class B { save(req) => @; }',
+        'super.save(r)': 'class B { save(req) => @; }',
+        'top(r)': 'top(req) => @;',
+        'H.save(r)': 'class H { static save(req) => @; }',
+      };
+      for (MapEntry<String, String> item in calls.entries) {
+        String store = 'store(DoxRequest r) => ${item.key};';
+        List<AuditFinding> found = check(
+          store,
+          item.value.replaceFirst('@', 'f(req.all())'),
+        );
+        expect(found.single.file, 'lib/b.dart', reason: item.key);
+        expect(
+          check(store, item.value.replaceFirst('@', 'req.validate<A>()')),
+          isEmpty,
+          reason: item.key,
+        );
+      }
+      // the class of the route has the method, not the parent
+      expect(
+        check(
+          'save(req) => f(req.all());',
+          'class B { store(DoxRequest r) => save(r); save(req) => 1; }',
+        ),
+        hasLength(1),
+      );
+    });
+
+    test('knows a DTO only by its annotation', () {
+      expect(
+        body('store(DoxRequest r, SaveOther b) => r.all();'),
+        hasLength(1),
+      );
+      expect(
+        body('store(DoxRequest r) { var d; d = r.all(); s.parse({...d}); }'),
+        isEmpty,
+      );
+      expect(
+        body('store(DoxRequest r) => SaveX(data: r.all()).validate();'),
         isEmpty,
       );
     });
@@ -596,7 +684,84 @@ void main() {
     });
   });
 
+  group('raw-sql, third review', () {
+    test('finds a value in each element of a list', () {
+      for (String code in <String>[
+        "var l = ['a', if (p.b) 'n = \$p'];\nq.whereRaw(l.join(' '));",
+        "q.whereRaw(['a', if (p.b) 'c' else 'n = \$p'].join(' '));",
+        "q.whereRaw([for (var n in p) 'n = \$n'].join(' '));",
+        "q.whereRaw(['a', ...['n = \$p']].join(' '));",
+        "q.whereRaw(p.map((n) => 'n = \$n').join(' '));",
+        "q.whereRaw(p.map((n) { return 'n = \$n'; }).toList().join(' '));",
+        "q.whereRaw(p.map(quote).join(' '));",
+        "var c = switch (p) { 1 => 'a', _ => p };\nq.orderByRaw('\$c desc');",
+      ]) {
+        expect(sql(code), hasLength(1), reason: code);
+      }
+    });
+
+    test('accepts a fixed list, numbers and placeholders', () {
+      for (String code in <String>[
+        "const m = {'new': 'id desc'};\nq.orderByRaw(m[p.input('s')] ?? 'id');",
+        "const m = {'new': 'id'};\nq.orderByRaw('\${m[p.query['s']]} desc');",
+        "q.whereRaw('a = \${int.parse(p)}');",
+        "q.whereRaw('a in (\${p.map((_) => '?').join(',')})');",
+        "q.whereRaw('a in (\${List.filled(p, '?').join(',')})');",
+        "q.whereRaw('a in (\${List.generate(p, (i) => '@a\$i').join(',')})');",
+        "q.orderByRaw(column(p.input('s')));",
+        "q.whereRaw(['a', if (p) 'b'].join(' and '));",
+      ]) {
+        expect(sql(code), isEmpty, reason: code);
+      }
+      AuditApp app = AuditApp(
+        sources: <DartSource>[
+          DartSource(
+            'lib/a.dart',
+            "class A { final t = 'u'; f() => q.whereRaw('\${this.t} = 1'); }",
+          ),
+        ],
+      );
+      expect(only(const RawSqlRule(), app), isEmpty);
+    });
+
+    test('reads the new value of a parameter', () {
+      expect(sql("p += 'n = \$p';\nq.whereRaw(p);"), hasLength(1));
+      expect(sql("p = 'n = \$p';\nq.whereRaw(p);"), hasLength(1));
+      expect(
+        sql("final w = 'n = \$p';\nlog((w) => 1);\nq.whereRaw(w);"),
+        hasLength(1),
+      );
+    });
+  });
+
+  test('write-auth: a class that is always optional is not auth', () {
+    for (String code in <String>[
+      'class M extends AuthMiddleware { M() : super(optional: true); }',
+      'class M extends AuthMiddleware { M({super.optional = true}); }',
+      'class N extends AuthMiddleware { N() : super(guard: g(), optional: true);'
+          ' }\nclass M extends N {}',
+    ]) {
+      expect(_writeAuthOf(code), hasLength(1), reason: code);
+    }
+    for (String code in <String>[
+      'class M extends AuthMiddleware { M({super.optional}); }',
+      'class M = AuthMiddleware with X;',
+      'class M with IAuthMiddleware {}',
+    ]) {
+      expect(_writeAuthOf(code), isEmpty, reason: code);
+    }
+  });
+
   group('cors-origin', () {
+    test('reads const', () {
+      AuditApp app = AuditApp(
+        sources: <DartSource>[
+          DartSource('lib/a.dart', "var c = const CORSConfig(origin: '*');"),
+        ],
+      );
+      expect(only(const CorsOriginRule(), app), hasLength(1));
+    });
+
     test('finds an origin that is always *', () {
       expect(cors("origin: '*'"), hasLength(1));
       expect(cors("origin: <String>['https://a.b', '*']"), hasLength(1));
@@ -811,7 +976,9 @@ void main() {
       var (int code, String out, _) = await run(json, <String>['--json']);
       expect(code, 0);
       expect(out, contains('"unchecked":["MOUNT /a"]'));
-      file.writeAsStringSync('r() { Route.fallback(c, when: isPost); }');
+      file.writeAsStringSync(
+        'r() { Route.fallback((r) { a; }, when: isPost); }',
+      );
       expect((await run(json)).$3, contains('could not check FALLBACK /a'));
     });
 
@@ -834,6 +1001,55 @@ void main() {
       expect((await run(json)).$1, 0);
       write('lib/a.dart', const Duration(hours: 1));
       expect((await run(json)).$1, 2);
+    });
+
+    test('the command gives the exit code of the script', () async {
+      addTearDown(() => exitCode = 0);
+      File('pubspec.yaml').writeAsStringSync(
+        'name: app\nenvironment:\n  sdk: ^3.13.0\n'
+        'dependencies:\n  dox_audit:\n    path: ${before.path}\n',
+      );
+      ProcessResult got = await Process.run(
+        Platform.resolvedExecutable,
+        <String>['pub', 'get', '--offline'],
+      );
+      expect(got.exitCode, 0, reason: '${got.stderr}');
+      File config = File('lib/config/audit.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(
+          "import 'package:dox_audit/dox_audit.dart';\n"
+          'const AuditConfig auditConfig = AuditConfig();\n',
+        );
+      await AuditCommand().run(<String>['--nope']);
+      expect(exitCode, 2);
+      exitCode = 0;
+      config.writeAsStringSync('broken');
+      await AuditCommand().run(<String>[]);
+      expect(exitCode, 2);
+    });
+
+    test('a route that the config ignores is not in unchecked', () async {
+      File('fake.dart').writeAsStringSync(
+        "main() => print('{\"models\":[],\"routes\":[{\"method\":\"MOUNT\",'\n"
+        "'\"path\":\"/a\",\"handler\":\"Closure\",\"middleware\":[]}]}');",
+      );
+      for (AuditConfig config in const <AuditConfig>[
+        AuditConfig(disabled: <String>['write-auth']),
+        AuditConfig(
+          ignore: <AuditIgnore>[
+            AuditIgnore(rule: 'write-auth', route: 'MOUNT /a'),
+          ],
+        ),
+      ]) {
+        StringBuffer err = StringBuffer();
+        await Audit(
+          config: config,
+          describe: <String>[Platform.resolvedExecutable, 'fake.dart'],
+          out: StringBuffer(),
+          err: err,
+        ).run(const <String>[]);
+        expect('$err', isEmpty);
+      }
     });
 
     test('the command gives the exit code of the audit', () async {

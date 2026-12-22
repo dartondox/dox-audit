@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
 
 import 'dart_source.dart';
 
@@ -79,6 +80,27 @@ class AuditApp {
     return null;
   }
 
+  /// The method [name] that an object of the class [type] has.
+  MethodDeclaration? methodOf(String type, String name) {
+    for (DartSource source in sources) {
+      ClassDeclaration? found = source.classNamed(type);
+      if (found != null) return _method(found, name, <String>{});
+    }
+    return null;
+  }
+
+  /// The function [name] that is not in a class.
+  FunctionDeclaration? functionNamed(String name) {
+    for (DartSource source in sources) {
+      for (CompilationUnitMember item in source.unit.declarations) {
+        if (item is FunctionDeclaration && item.name.lexeme == name) {
+          return item;
+        }
+      }
+    }
+    return null;
+  }
+
   /// The file that has [node].
   DartSource? sourceOf(AstNode node) {
     for (DartSource source in sources) {
@@ -100,15 +122,14 @@ class AuditApp {
   /// The routes that can answer a write, but `dox describe` does not show
   /// if they do: `Route.mount`, and `Route.fallback` with `when`.
   List<AuditRoute> get unknownWrites {
-    bool hasWhen = false;
+    _FallbackVisitor fallbacks = _FallbackVisitor();
     for (DartSource source in sources) {
-      if (RegExp(r'\bRoute\s*\.fallback\b[^;]*\bwhen:').hasMatch(source.text)) {
-        hasWhen = true;
-      }
+      source.unit.accept(fallbacks);
     }
     return <AuditRoute>[
       for (AuditRoute route in routes)
-        if (route.method == 'MOUNT' || route.method == 'FALLBACK' && hasWhen)
+        if (route.method == 'MOUNT' ||
+            route.method == 'FALLBACK' && fallbacks.hasWhen)
           route,
     ];
   }
@@ -123,6 +144,26 @@ class AuditApp {
             handlerOf(route) == null)
           route,
     ];
+  }
+}
+
+/// Looks for `Route.fallback(..., when: ...)`.
+class _FallbackVisitor extends RecursiveAstVisitor<void> {
+  bool hasWhen = false;
+
+  @override
+  void visitMethodInvocation(MethodInvocation node) {
+    Expression? target = node.target;
+    if (target is SimpleIdentifier &&
+        target.name == 'Route' &&
+        node.methodName.name == 'fallback') {
+      for (Argument argument in node.argumentList.arguments) {
+        if (argument is NamedArgument && argument.name.lexeme == 'when') {
+          hasWhen = true;
+        }
+      }
+    }
+    super.visitMethodInvocation(node);
   }
 }
 

@@ -11,8 +11,18 @@ class HiddenSecretRule extends AuditRule {
 
   static final RegExp _secret = RegExp(
     r'(^|_)(password|passwd|pwd|passcode|passphrase|secret|token|otp|'
-    r'credential|api_?key|private_?key)s?(_(?!type(_|$))|$)',
+    r'credential|recovery_?code|(api|private|access|encryption|signing)_?key)'
+    r's?\d*(_|$)',
   );
+
+  /// `token_type` or `password_reset_url` describe a secret
+  static final RegExp _about = RegExp(
+    r'_(type|name|url|hint|expires(_in|_at)?)$',
+  );
+
+  static bool _isSecret(String name) {
+    return _secret.hasMatch(name) && !_about.hasMatch(name);
+  }
 
   @override
   String get id => 'hidden-secret';
@@ -23,8 +33,8 @@ class HiddenSecretRule extends AuditRule {
       for (AuditField field in model.fields) {
         // `token_count` or `password_changed_at` are not secrets
         if (field.type != 'String' ||
-            !_secret.hasMatch(_snake(field.name)) &&
-                !_secret.hasMatch(_snake(field.column)) ||
+            !_isSecret(_snake(field.name)) &&
+                !_isSecret(_snake(field.column)) ||
             _isHidden(app, model, field)) {
           continue;
         }

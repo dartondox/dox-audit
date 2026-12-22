@@ -9,8 +9,8 @@ import '../dart_source.dart';
 /// `body-validation`: a controller method of a write route that reads the
 /// input from the request, and has no DTO and no validation.
 ///
-/// It reads the controller method, and the methods of the same class that get
-/// the request. A closure, and a request that the
+/// It reads the controller method, and the methods of the class and the
+/// functions of the app that get the request. A closure, and a request that the
 /// method gives to a service, are not checked.
 class BodyValidationRule extends AuditRule {
   const BodyValidationRule();
@@ -42,17 +42,23 @@ class BodyValidationRule extends AuditRule {
         if (dtos.contains(type.name.lexeme)) hasDto = true;
       }
       if (request == null || hasDto) continue;
-      _InputVisitor visitor = _InputVisitor(request);
+      _InputVisitor visitor = _InputVisitor(
+        app,
+        route.handler.split('.').first,
+        request,
+      );
       method.body.accept(visitor);
-      if (visitor.read == null || visitor.validates) continue;
+      AstNode? read = visitor.read;
+      if (read == null || visitor.validates) continue;
+      DartSource? source = app.sourceOf(read);
       yield AuditFinding(
         rule: id,
         message: '${route.label} reads input that nothing validates.',
         fix:
             'Take a @Dto class as a parameter of ${route.handler}, or call '
             '$request.validate().',
-        file: app.sourceOf(method)!.path,
-        line: app.sourceOf(method)!.lineAt(visitor.read!),
+        file: source?.path,
+        line: source?.lineAt(read.offset),
         route: route.label,
       );
     }
@@ -71,17 +77,23 @@ class BodyValidationRule extends AuditRule {
 
 /// Finds where a method reads the input, and if it validates.
 class _InputVisitor extends RecursiveAstVisitor<void> {
-  _InputVisitor(String request) : _requests = <String>{request};
+  _InputVisitor(this.app, this.controller, String request)
+    : _requests = <String>{request};
+
+  final AuditApp app;
+
+  /// the class of the route
+  final String controller;
 
   /// the names of the `DoxRequest`, in the method that is read now
   Set<String> _requests;
 
   /// the variables that have all the input
   Set<String> _inputs = <String>{};
-  final Set<MethodDeclaration> _seen = <MethodDeclaration>{};
+  final Set<FunctionBody> _seen = <FunctionBody>{};
 
-  /// where the first read is
-  int? read;
+  /// the first read
+  AstNode? read;
   bool validates = false;
 
   static const Set<String> _reads = <String>{
@@ -106,6 +118,7 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
   };
 
   bool _isRequest(AstNode? node) {
+    if (node is NamedArgument) return _isRequest(node.argumentExpression);
     return node is SimpleIdentifier && _requests.contains(node.name);
   }
 
@@ -113,6 +126,9 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
   bool _isInput(AstNode? node) {
     return switch (node) {
       SimpleIdentifier() => _inputs.contains(node.name),
+      NamedArgument() => _isInput(node.argumentExpression),
+      SpreadElement() => _isInput(node.expression),
+      SetOrMapLiteral() => node.elements.any(_isInput),
       ParenthesizedExpression() => _isInput(node.expression),
       AsExpression() => _isInput(node.expression),
       AwaitExpression() => _isInput(node.expression),
@@ -150,6 +166,15 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
     super.visitVariableDeclaration(node);
   }
 
+  @override
+  void visitAssignmentExpression(AssignmentExpression node) {
+    Expression target = node.leftHandSide;
+    if (target is SimpleIdentifier && _isInput(node.rightHandSide)) {
+      _inputs.add(target.name);
+    }
+    super.visitAssignmentExpression(node);
+  }
+
   static Iterable<Argument> _argumentsOf(Expression? call) {
     return switch (call) {
       MethodInvocation() => call.argumentList.arguments,
@@ -170,52 +195,71 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
             node.argumentList.arguments.any(_isInput))) {
       validates = true;
     }
-    if (_isRequest(target) && _reads.contains(name)) read ??= node.offset;
-    if (target == null || target is ThisExpression) _follow(node);
+    if (_isRequest(target) && _reads.contains(name)) read ??= node;
+    _follow(node, target);
     super.visitMethodInvocation(node);
   }
 
-  /// Reads a method of the same class that gets the request.
-  void _follow(MethodInvocation call) {
+  /// Reads a method of the controller, a static method or a function that
+  /// gets the request. A method of another object is not known.
+  void _follow(MethodInvocation call, Expression? target) {
     List<Argument> arguments = call.argumentList.arguments;
-    AstNode? type = call;
-    while (type != null && DartSource.membersOf(type) == null) {
-      type = type.parent;
+    if (!arguments.any(_isRequest) && !arguments.any(_isInput)) return;
+    String name = call.methodName.name;
+    MethodDeclaration? method;
+    FunctionDeclaration? function;
+    if (target == null || target is ThisExpression) {
+      method = app.methodOf(controller, name);
+      if (method == null && target == null) function = app.functionNamed(name);
+    } else if (target is SuperExpression) {
+      String? parent = call
+          .thisOrAncestorOfType<ClassDeclaration>()
+          ?.extendsClause
+          ?.superclass
+          .name
+          .lexeme;
+      if (parent != null) method = app.methodOf(parent, name);
+    } else if (target is SimpleIdentifier) {
+      method = app.methodOf(target.name, name);
     }
-    MethodDeclaration? method = DartSource.methodIn(
-      DartSource.membersOf(type) ?? const <ClassMember>[],
-      call.methodName.name,
-    );
-    if (method == null) return;
+    FunctionBody? body = method?.body ?? function?.functionExpression.body;
+    if (body == null) return;
     List<FormalParameter> parameters =
-        method.parameters?.parameters ?? const <FormalParameter>[];
+        (method?.parameters ?? function?.functionExpression.parameters)
+            ?.parameters ??
+        const <FormalParameter>[];
     Set<String> requests = <String>{};
     Set<String> inputs = <String>{};
-    for (int i = 0; i < arguments.length && i < parameters.length; i++) {
-      String? name = parameters[i].name?.lexeme;
+    for (int i = 0; i < arguments.length; i++) {
+      Argument argument = arguments[i];
+      String? name = argument is NamedArgument
+          ? argument.name.lexeme
+          : i < parameters.length
+          ? parameters[i].name?.lexeme
+          : null;
       if (name == null) continue;
-      if (_isRequest(arguments[i])) requests.add(name);
-      if (_isInput(arguments[i])) inputs.add(name);
+      if (_isRequest(argument)) requests.add(name);
+      if (_isInput(argument)) inputs.add(name);
     }
-    if (requests.isEmpty && inputs.isEmpty || !_seen.add(method)) return;
+    if (requests.isEmpty && inputs.isEmpty || !_seen.add(body)) return;
     Set<String> oldRequests = _requests;
     Set<String> oldInputs = _inputs;
     _requests = requests;
     _inputs = inputs;
-    method.body.accept(this);
+    body.accept(this);
     _requests = oldRequests;
     _inputs = oldInputs;
   }
 
   @override
   void visitPrefixedIdentifier(PrefixedIdentifier node) {
-    if (_isInput(node)) read ??= node.offset;
+    if (_isInput(node)) read ??= node;
     super.visitPrefixedIdentifier(node);
   }
 
   @override
   void visitPropertyAccess(PropertyAccess node) {
-    if (_isInput(node)) read ??= node.offset;
+    if (_isInput(node)) read ??= node;
     super.visitPropertyAccess(node);
   }
 }

@@ -66,7 +66,7 @@ query.orderByRaw('$column desc');
 
 If a call has many lines, put the comment at the line of the method name, like `.orderByRaw(`.
 
-A comment on a controller method does not ignore `write-auth`, because one method can have many routes. Use `ignore` in the config for a route.
+A comment on a controller method does not ignore `write-auth`, because one method can have many routes. Use `ignore` in the config for a route. For `AuthMiddleware(optional: true)` in the call of a route, put the comment above that call.
 
 ## Write your own rule
 
@@ -104,9 +104,10 @@ A result with no problems does not prove that the app is safe. The audit does no
 - Code that is not in `lib/`, like the migrations in `db/`.
 - A route that a provider adds, because `dox describe` does not show it.
 - Input that a closure reads, or that a service reads from the request.
-- SQL that is all in a parameter, or that comes from another function.
+- Input that a method reads after a check of other input. One check is sufficient for the full method.
+- SQL that is all in a parameter or in a field of a DTO, or that comes from another function.
 - SQL that starts with an unusual word, in a method like `query()` that other classes can also have.
-- `AuthMiddleware(optional: true)` on a group or a router. The audit finds it only in the call of the route.
+- `AuthMiddleware(optional: true)` on a group or a router, or in a variable. The audit finds it only in the call of the route.
 - A CORS origin that comes from a variable or from the environment.
 - `CORSConfig(enabled: false)` with CORS on for one route.
 

@@ -153,10 +153,34 @@ class _SqlText {
 
   final Set<String> _seen = <String>{};
 
-  /// The members of a request that give the input of the client.
-  static final RegExp _input = RegExp(
-    r'\.(input|all|only|header|cookie)\(|\.(body|query|param)(\[|$)',
-  );
+  /// the names of the index in `List.generate`
+  final Set<String> _numbers = <String>{};
+
+  /// true for `req.input('a')`, `req.body['a']` and what comes from them
+  static bool _isInput(Expression? value) {
+    return switch (value) {
+      ParenthesizedExpression() => _isInput(value.expression),
+      AsExpression() => _isInput(value.expression),
+      AwaitExpression() => _isInput(value.expression),
+      PostfixExpression() => _isInput(value.operand),
+      IndexExpression() => _isInput(value.realTarget),
+      MethodInvocation(:Expression target) =>
+        const <String>{
+              'input',
+              'all',
+              'only',
+              'header',
+              'cookie',
+            }.contains(value.methodName.name) ||
+            _isInput(target),
+      PrefixedIdentifier() => _inputs.contains(value.identifier.name),
+      PropertyAccess() =>
+        _inputs.contains(value.propertyName.name) || _isInput(value.target),
+      _ => false,
+    };
+  }
+
+  static const Set<String> _inputs = <String>{'body', 'query', 'param'};
 
   /// the methods of a text or a list that keep the text
   static const Set<String> _keeps = <String>{
@@ -169,6 +193,7 @@ class _SqlText {
     'replaceAll',
     'replaceFirst',
     'join',
+    'toList',
   };
 
   /// Reads [value]. With [isPart], it is a part of a longer text. A value
@@ -207,14 +232,17 @@ class _SqlText {
       case PrefixedIdentifier() || PropertyAccess()
           when _addConstant(value.toSource(), isPart):
         break;
+      case PropertyAccess(target: ThisExpression()):
+        bool fixed = _addMember(value.propertyName.name, isPart) ?? false;
+        if (!fixed && isPart) _addValue();
       case ListLiteral():
+        // the parts of a text, for `join`
         for (CollectionElement item in value.elements) {
-          // the parts of a text, for `join`
-          if (item is Expression) add(item, isPart: true);
+          _addElement(item, true);
         }
       case SetOrMapLiteral():
         for (CollectionElement item in value.elements) {
-          if (item is MapLiteralEntry) add(item.value, isPart: isPart);
+          _addElement(item, isPart);
         }
       case Literal():
         break;
@@ -234,16 +262,68 @@ class _SqlText {
               .whereType<Expression>()
               .forEach(_addPart);
         }
-      case IndexExpression(:Expression target)
-          when !_input.hasMatch(value.toSource()):
+      case MethodInvocation(target: SimpleIdentifier(:String name))
+          when const <String>{'int', 'double', 'num'}.contains(name):
+        // a number can not change the SQL
+        break;
+      case MethodInvocation() when _addBuilt(value):
+        break;
+      case IndexExpression(:Expression target) when !_isInput(target):
         // a value of a fixed map is fixed
         add(target, isPart: isPart);
       default:
-        if (isPart || _input.hasMatch(value.toSource())) _addValue();
+        if (isPart || _isInput(value)) _addValue();
     }
   }
 
   void _addPart(Expression value) => add(value, isPart: true);
+
+  void _addElement(CollectionElement item, bool isPart) {
+    switch (item) {
+      case Expression():
+        add(item, isPart: isPart);
+      case MapLiteralEntry():
+        add(item.value, isPart: isPart);
+      case IfElement():
+        _addElement(item.thenElement, isPart);
+        CollectionElement? other = item.elseElement;
+        if (other != null) _addElement(other, isPart);
+      case ForElement():
+        _addElement(item.body, isPart);
+      case SpreadElement():
+        add(item.expression, isPart: isPart);
+      default:
+        _addValue();
+    }
+  }
+
+  /// Reads the function of `names.map((n) => ...)` and `List.generate`, and
+  /// the text of `List.filled`. Gives false for another call.
+  bool _addBuilt(MethodInvocation call) {
+    String name = call.methodName.name;
+    Expression? target = call.target;
+    bool isList = target is SimpleIdentifier && target.name == 'List';
+    if (name != 'map' && !isList) return false;
+    Argument? last = call.argumentList.arguments.lastOrNull;
+    if (last is! FunctionExpression) {
+      if (last is Expression) _addPart(last);
+      return true;
+    }
+    if (isList) {
+      // the index is a number
+      String? index = last.parameters?.parameters.firstOrNull?.name?.lexeme;
+      if (index != null) _numbers.add(index);
+    }
+    FunctionBody body = last.body;
+    if (body is ExpressionFunctionBody) {
+      _addPart(body.expression);
+    } else {
+      _ReturnVisitor returns = _ReturnVisitor();
+      body.accept(returns);
+      returns.values.forEach(_addPart);
+    }
+    return true;
+  }
 
   /// What `buffer.write(x)` or `list.add(x)` puts in the text.
   static Iterable<Expression> _writes(Expression call) {
@@ -353,6 +433,7 @@ class _SqlText {
   }
 
   void _addVariable(String name, bool isPart) {
+    if (_numbers.contains(name)) return;
     // the same variable can be the whole text and a part of it
     if (!_seen.add('$name $isPart')) return;
     // the outermost function also has the variables that a closure uses
@@ -368,16 +449,26 @@ class _SqlText {
       // not a name of the function or the class
       if (member == null && _addFixed(constants[name], isPart)) return;
     }
-    if (values.isUnknown || values.isEmpty) {
-      if (isPart) _addValue();
-      return;
-    }
+    // a parameter can also get a new value
+    if (isPart && (values.isUnknown || values.isEmpty)) return _addValue();
     for (Expression value in values.values) {
       add(value, isPart: isPart);
     }
     for (Expression value in values.added) {
       add(value, isPart: true);
     }
+  }
+}
+
+/// the values that a function returns
+class _ReturnVisitor extends RecursiveAstVisitor<void> {
+  final List<Expression> values = <Expression>[];
+
+  @override
+  void visitReturnStatement(ReturnStatement node) {
+    Expression? value = node.expression;
+    if (value != null) values.add(value);
+    super.visitReturnStatement(node);
   }
 }
 
