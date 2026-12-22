@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:analyzer/dart/ast/ast.dart';
+
 import 'audit_app.dart';
 import 'audit_config.dart';
 import 'audit_finding.dart';
@@ -218,8 +220,9 @@ class Audit {
         'run. Run `dox build_runner:build` first.',
       );
     }
-    // without this file, `dox describe` does not know the controllers
-    if (app.unknownHandlers.isNotEmpty &&
+    // without this file, `dox describe` does not know the controllers, or
+    // says that their routes are closures
+    if ((app.unknownHandlers.isNotEmpty || _hidesController(app)) &&
         !File('lib/generated/openapi.g.dart').existsSync()) {
       throw const AuditException(
         'There is no lib/generated/openapi.g.dart, so the audit did not run. '
@@ -227,6 +230,20 @@ class Audit {
       );
     }
     return app;
+  }
+
+  static bool _hidesController(AuditApp app) {
+    bool hasClosure = false;
+    for (AuditRoute route in app.routes) {
+      if (route.isWrite && route.handler == 'Closure') hasClosure = true;
+    }
+    if (!hasClosure) return false;
+    for (DartSource source in app.sources) {
+      for (ClassDeclaration type in source.classes) {
+        if (type.namePart.typeName.lexeme.endsWith('Controller')) return true;
+      }
+    }
+    return false;
   }
 
   /// `dox describe` also says stale after a change of the audit config,

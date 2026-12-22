@@ -95,7 +95,7 @@ class WriteAuthRule extends AuditRule {
             ),
             _ => (null, const <NamedType?>[]),
           };
-          if (name == null || _optional.hasMatch(type.toSource())) continue;
+          if (name == null || _isOptionalClass(type)) continue;
           for (NamedType? parent in parents) {
             if (names.contains(parent?.name.lexeme)) names.add(name);
           }
@@ -104,9 +104,21 @@ class WriteAuthRule extends AuditRule {
     }
   }
 
+  static bool _isOptionalClass(CompilationUnitMember type) {
+    for (ClassMember member
+        in DartSource.membersOf(type) ?? const <ClassMember>[]) {
+      // this method makes an optional copy, the class itself is not optional
+      if (member is MethodDeclaration && member.name.lexeme == 'asOptional') {
+        continue;
+      }
+      if (_optional.hasMatch(member.toSource())) return true;
+    }
+    return false;
+  }
+
   /// a class that is always optional, or optional by default
   static final RegExp _optional = RegExp(
-    r'\bsuper(\.\w+)?\([^;{]*\boptional: true\b|\boptional (=|=>) true\b',
+    r'\bsuper(\.\w+)?\([^;{]*\boptional: true\b|\boptional\s*(=|=>|\{\s*return) true\b',
   );
 }
 

@@ -358,6 +358,10 @@ void main() {
         'var {"a": a} = r.body;',
         "r.file('a');",
         "r.integer('a');",
+        'f(r.requestBody.json);',
+        'f(r.requestBody.text);',
+        'final b = r.requestBody; f(b.map);',
+        '_log(r); f(r.all()); }\n_log(DoxRequest q) { q.ip();',
         "r.boolean('a');",
         "r.except(['a']);",
       ]) {
@@ -411,6 +415,10 @@ void main() {
         'save(r)': 'class B { save(req) => @; }',
         'super.save(r)': 'class B { save(req) => @; }',
         'top(r)': 'top(req) => @;',
+        'H.make(r)': 'class H { factory H.make(req) => @; }',
+        'H(r)': 'class H { H(req) : a = @; }',
+        'const H(r)': 'class H { H(req) { @; } }',
+        'new H.make(r)': 'class H { H.make(req) { @; } }',
         'H.save(r)': 'class H { static save(req) => @; }',
       };
       for (MapEntry<String, String> item in calls.entries) {
@@ -432,6 +440,51 @@ void main() {
           'save(req) => f(req.all());',
           'class B { store(DoxRequest r) => save(r); save(req) => 1; }',
         ),
+        hasLength(1),
+      );
+    });
+
+    test('a private helper is the one of the same file', () {
+      List<AuditFinding> check(String other) {
+        return only(
+          const BodyValidationRule(),
+          AuditApp(
+            routes: <AuditRoute>[route('POST', 'store')],
+            sources: <DartSource>[
+              DartSource('lib/a.dart', '_save(q) => $other;\nclass H {}'),
+              DartSource(
+                controllerFile,
+                'class PostController { store(DoxRequest r) => _save(r); }\n'
+                '_save(q) => q.all();',
+              ),
+            ],
+          ),
+        );
+      }
+
+      expect(check('q.ip()'), hasLength(1));
+      expect(check('q.validate<A>()'), hasLength(1));
+    });
+
+    test('a helper can give the input back', () {
+      for (String code in <String>[
+        'store(DoxRequest r) { var d = _in(r); return s.parse(d); }\n'
+            '_in(DoxRequest q) => q.only([1]);',
+        'store(DoxRequest r) => s.parse(_in(r));\n'
+            '_in(DoxRequest q) { var d = q.all(); return d; }',
+      ]) {
+        expect(body(code), isEmpty, reason: code);
+      }
+      expect(
+        body(
+          'store(DoxRequest r) { s.parse(_id(r)); f(r.all()); }\n'
+          "_id(DoxRequest q) => q.input('id');",
+        ),
+        hasLength(1),
+      );
+      // the names of the helper are not names of the method
+      expect(
+        body('store(DoxRequest r) { _a(r.all()); s.parse(d); }\n_a(d) => 1;'),
         hasLength(1),
       );
     });
@@ -732,6 +785,84 @@ void main() {
         hasLength(1),
       );
     });
+  });
+
+  group('raw-sql, fourth review', () {
+    test('follows the text through the methods of a text or a list', () {
+      for (String code in <String>[
+        "var w = '';\nw += ' AND n = \$p';\nq.whereRaw(w.substring(5));",
+        "q.whereRaw(['n = \$p'].where((s) => s.isNotEmpty).join(' '));",
+        "q.whereRaw(['n = \$p'].whereType<String>().join(' '));",
+        "q.whereRaw(['n = \$p'].nonNulls.join(' '));",
+        "q.whereRaw(['n = \$p', 'b'].reduce((a, b) => '\$a and \$b'));",
+        "q.whereRaw(['b'].fold('n = \$p', (a, b) => '\$a and \$b'));",
+        "q.whereRaw(['n = \$p'].first);",
+        "q.whereRaw(('n = \$p').unknown().other);",
+        "var l = [];\nl.insert(0, 'n = \$p');\nq.whereRaw(l.join(' '));",
+        "var s = p.input('s');\nq.orderByRaw(s.split(':').first);",
+        "q.orderByRaw(p.header('s'));",
+        "q.orderByRaw(p.param['s']);",
+        "q.orderByRaw(p.pathParams['s']);",
+        "this.s = 'n = \$p';\nq.whereRaw(this.s);",
+        "var b = p.body;\nq.orderByRaw(b['s']);",
+        "for (var n in p) { q.whereRaw('n = \$n'); }",
+      ]) {
+        expect(sql(code), hasLength(1), reason: code);
+      }
+    });
+
+    test('accepts text that comes from a fixed list', () {
+      for (String code in <String>[
+        "const c = ['id', 'n'];\nq.selectRaw(c.map((c) => 't.\$c').join(','));",
+        "const c = ['id', 'n'];\nq.selectRaw([for (final x in c) 't.\$x'].join());",
+        "for (final x in ['a', 'b']) { q.execute('truncate \$x '); }",
+        "q.whereRaw(['a', 'b'].reduce((a, b) => '\$a and \$b'));",
+        'q.orderByRaw(sort.column);',
+      ]) {
+        expect(sql(code), isEmpty, reason: code);
+      }
+    });
+
+    test('a const is fixed, and a closure sees the variables outside', () {
+      AuditApp app = AuditApp(
+        sources: <DartSource>[
+          DartSource(
+            'lib/a.dart',
+            "const t = 'a \${A.x}';\n"
+                "f(p) { q.whereRaw('b = \$t'); }",
+          ),
+          DartSource(
+            'lib/b.dart',
+            "f(p) { var w = 'n = \$p';\nrun(() { q.whereRaw(w); }); }",
+          ),
+        ],
+      );
+      expect(only(const RawSqlRule(), app).single.file, 'lib/b.dart');
+    });
+  });
+
+  test('write-auth: asOptional does not make the class optional', () {
+    for (String code in <String>[
+      'asOptional() => M()..optional = true;',
+      'asOptional() { optional = true; return this; }',
+    ]) {
+      expect(
+        _writeAuthOf('class M implements IAuthMiddleware { $code }'),
+        isEmpty,
+        reason: code,
+      );
+    }
+    for (String code in <String>[
+      'bool get optional { return true; }',
+      'bool get optional => true;',
+      'M() : super.guard(optional: true);',
+    ]) {
+      expect(
+        _writeAuthOf('class M extends AuthMiddleware { $code }'),
+        hasLength(1),
+        reason: code,
+      );
+    }
   });
 
   test('write-auth: a class that is always optional is not auth', () {
@@ -1059,6 +1190,26 @@ void main() {
       expect(AuditCommand.codeOf(0), 0);
       expect(AuditCommand.codeOf(1), 1);
       expect(AuditCommand.codeOf(254), 2);
+    });
+
+    test('gives 2 when the build did not write the controllers', () async {
+      Map<String, Object?> json = <String, Object?>{
+        'routes': <Object?>[
+          <String, Object?>{
+            'method': 'POST',
+            'path': '/a',
+            'handler': 'Closure',
+            'middleware': <String>['AuthMiddleware'],
+          },
+        ],
+        'models': <Object?>[],
+      };
+      File('lib/a.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync('class AController {}');
+      expect((await run(json)).$1, 2);
+      File('lib/generated/openapi.g.dart').createSync(recursive: true);
+      expect((await run(json)).$1, 0);
     });
 
     test('gives 2 when a part of the app did not load', () async {

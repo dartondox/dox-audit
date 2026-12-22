@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:analyzer/dart/analysis/results.dart';
 import 'package:analyzer/dart/analysis/utilities.dart';
 import 'package:analyzer/dart/ast/ast.dart';
+import 'package:analyzer/dart/ast/visitor.dart';
 
 /// One Dart file of the app, as text and as a syntax tree. The tree has
 /// no types, because that would need a full (slow) analysis of the app.
@@ -70,6 +71,14 @@ class DartSource {
     };
   }
 
+  /// The values that a function with this [body] returns.
+  static List<Expression> returnsOf(FunctionBody body) {
+    if (body is ExpressionFunctionBody) return <Expression>[body.expression];
+    _ReturnVisitor returns = _ReturnVisitor();
+    body.accept(returns);
+    return returns.values;
+  }
+
   static MethodDeclaration? methodIn(
     Iterable<ClassMember> members,
     String name,
@@ -110,4 +119,19 @@ class DartSource {
             lines[line - 2].trimLeft().startsWith('//') &&
             comment.hasMatch(lines[line - 2]));
   }
+}
+
+class _ReturnVisitor extends RecursiveAstVisitor<void> {
+  final List<Expression> values = <Expression>[];
+
+  @override
+  void visitReturnStatement(ReturnStatement node) {
+    Expression? value = node.expression;
+    if (value != null) values.add(value);
+    super.visitReturnStatement(node);
+  }
+
+  /// a closure in the function has its own values
+  @override
+  void visitFunctionExpression(FunctionExpression node) {}
 }

@@ -49,13 +49,16 @@ class AuditApp {
     List<String> names = route.handler.split('.');
     if (names.length != 2) return null;
     ClassDeclaration? type = source(route.file)?.classNamed(names.first);
-    return type == null ? null : _method(type, names.last, <String>{});
+    return type == null
+        ? null
+        : _method(type, names.last, <String>{}, source(route.file));
   }
 
   MethodDeclaration? _method(
     ClassDeclaration type,
     String name,
     Set<String> seen,
+    DartSource? near,
   ) {
     if (!seen.add(type.namePart.typeName.lexeme)) return null;
     MethodDeclaration? own = DartSource.methodIn(type.body.members, name);
@@ -66,13 +69,13 @@ class AuditApp {
       ?type.extendsClause?.superclass,
     ]) {
       String parentName = parent.name.lexeme;
-      for (DartSource source in sources) {
+      for (DartSource source in _nearFirst(near, parentName)) {
         MixinDeclaration? mixin = source.mixinNamed(parentName);
         ClassDeclaration? base = source.classNamed(parentName);
         MethodDeclaration? found = mixin != null
             ? DartSource.methodIn(mixin.body.members, name)
             : base != null
-            ? _method(base, name, seen)
+            ? _method(base, name, seen, source)
             : null;
         if (found != null) return found;
       }
@@ -80,18 +83,38 @@ class AuditApp {
     return null;
   }
 
-  /// The method [name] that an object of the class [type] has.
-  MethodDeclaration? methodOf(String type, String name) {
-    for (DartSource source in sources) {
+  /// The method [name] that an object of the class [type] has. Two files
+  /// can have the same class name, so the file [near] comes first.
+  MethodDeclaration? methodOf(String type, String name, {DartSource? near}) {
+    for (DartSource source in _nearFirst(near, type)) {
       ClassDeclaration? found = source.classNamed(type);
-      if (found != null) return _method(found, name, <String>{});
+      if (found != null) return _method(found, name, <String>{}, source);
+    }
+    return null;
+  }
+
+  /// The constructor `Type.name(...)`, or `Type(...)` for no [name].
+  ConstructorDeclaration? constructorOf(
+    String type,
+    String? name, {
+    DartSource? near,
+  }) {
+    for (DartSource source in _nearFirst(near, type)) {
+      ClassDeclaration? found = source.classNamed(type);
+      if (found == null) continue;
+      for (ClassMember member in found.body.members) {
+        if (member is ConstructorDeclaration && member.name?.lexeme == name) {
+          return member;
+        }
+      }
+      return null;
     }
     return null;
   }
 
   /// The function [name] that is not in a class.
-  FunctionDeclaration? functionNamed(String name) {
-    for (DartSource source in sources) {
+  FunctionDeclaration? functionNamed(String name, {DartSource? near}) {
+    for (DartSource source in _nearFirst(near, name)) {
       for (CompilationUnitMember item in source.unit.declarations) {
         if (item is FunctionDeclaration && item.name.lexeme == name) {
           return item;
@@ -99,6 +122,16 @@ class AuditApp {
       }
     }
     return null;
+  }
+
+  /// The files that can have [name], with [near] first. A private name is
+  /// only in its own file.
+  Iterable<DartSource> _nearFirst(DartSource? near, String name) sync* {
+    if (near != null) {
+      yield near;
+      if (name.startsWith('_')) return;
+    }
+    yield* sources;
   }
 
   /// The file that has [node].

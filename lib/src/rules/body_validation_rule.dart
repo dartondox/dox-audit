@@ -42,11 +42,7 @@ class BodyValidationRule extends AuditRule {
         if (dtos.contains(type.name.lexeme)) hasDto = true;
       }
       if (request == null || hasDto) continue;
-      _InputVisitor visitor = _InputVisitor(
-        app,
-        route.handler.split('.').first,
-        request,
-      );
+      _InputVisitor visitor = _InputVisitor(app, route, request);
       method.body.accept(visitor);
       AstNode? read = visitor.read;
       if (read == null || visitor.validates) continue;
@@ -77,20 +73,21 @@ class BodyValidationRule extends AuditRule {
 
 /// Finds where a method reads the input, and if it validates.
 class _InputVisitor extends RecursiveAstVisitor<void> {
-  _InputVisitor(this.app, this.controller, String request)
+  _InputVisitor(this.app, this.route, String request)
     : _requests = <String>{request};
 
   final AuditApp app;
 
-  /// the class of the route
-  final String controller;
+  final AuditRoute route;
 
   /// the names of the `DoxRequest`, in the method that is read now
   Set<String> _requests;
 
   /// the variables that have all the input
   Set<String> _inputs = <String>{};
-  final Set<FunctionBody> _seen = <FunctionBody>{};
+
+  /// the helpers that were read, and if they give the input back
+  final Map<FunctionBody, bool> _seen = <FunctionBody, bool>{};
 
   /// the first read
   AstNode? read;
@@ -134,25 +131,31 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
       AwaitExpression() => _isInput(node.expression),
       CascadeExpression() => _isInput(node.target),
       PrefixedIdentifier() =>
-        _isRequest(node.prefix) &&
-            const <String>{'body', 'query'}.contains(node.identifier.name),
+        _isRequest(node.prefix)
+            ? const <String>{
+                'body',
+                'query',
+                'requestBody',
+              }.contains(node.identifier.name)
+            : _isInput(node.prefix) && _isContent(node.identifier.name),
       PropertyAccess() =>
-        node.propertyName.name == 'map' && _isRequestBody(node.target),
+        _isInput(node.target) && _isContent(node.propertyName.name),
       MethodInvocation() =>
         _isRequest(node.realTarget) &&
-            const <String>{
-              'all',
-              'only',
-              'except',
-            }.contains(node.methodName.name),
+                const <String>{
+                  'all',
+                  'only',
+                  'except',
+                }.contains(node.methodName.name) ||
+            _isInput(node.realTarget) && _isContent(node.methodName.name) ||
+            _follow(node, node.realTarget),
       _ => false,
     };
   }
 
-  bool _isRequestBody(Expression? node) {
-    return node is PrefixedIdentifier &&
-        _isRequest(node.prefix) &&
-        node.identifier.name == 'requestBody';
+  /// the content of `req.requestBody`
+  static bool _isContent(String name) {
+    return const <String>{'map', 'json', 'text', 'bytes'}.contains(name);
   }
 
   @override
@@ -200,17 +203,55 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
     super.visitMethodInvocation(node);
   }
 
-  /// Reads a method of the controller, a static method or a function that
-  /// gets the request. A method of another object is not known.
-  void _follow(MethodInvocation call, Expression? target) {
+  /// `P(req)` with no `new` or `const` is a call in the tree
+  @override
+  void visitInstanceCreationExpression(InstanceCreationExpression node) {
+    NamedType type = node.constructorName.type;
+    DartSource? near = app.sourceOf(node);
+    // with no types, `new P.make(req)` looks like the class `make` of an
+    // import with the prefix `P`
+    String? prefix = type.importPrefix?.name.lexeme;
+    ConstructorDeclaration? found =
+        app.constructorOf(
+          type.name.lexeme,
+          node.constructorName.name?.name,
+          near: near,
+        ) ??
+        (prefix == null
+            ? null
+            : app.constructorOf(prefix, type.name.lexeme, near: near));
+    if (found != null) {
+      _read(
+        node.argumentList.arguments,
+        found.parameters,
+        found.body,
+        found.initializers,
+      );
+    }
+    super.visitInstanceCreationExpression(node);
+  }
+
+  /// Reads a method of the controller, a static method, a constructor or a
+  /// function that gets the request. A method of another object is not
+  /// known. Gives true when the helper gives the input back.
+  bool _follow(MethodInvocation call, Expression? target) {
     List<Argument> arguments = call.argumentList.arguments;
-    if (!arguments.any(_isRequest) && !arguments.any(_isInput)) return;
+    if (!arguments.any(_isRequest) && !arguments.any(_isInput)) return false;
     String name = call.methodName.name;
+    DartSource? near = app.sourceOf(call);
     MethodDeclaration? method;
     FunctionDeclaration? function;
+    ConstructorDeclaration? constructor;
     if (target == null || target is ThisExpression) {
-      method = app.methodOf(controller, name);
-      if (method == null && target == null) function = app.functionNamed(name);
+      method = app.methodOf(
+        route.handler.split('.').first,
+        name,
+        near: app.source(route.file),
+      );
+      if (method == null && target == null) {
+        function = app.functionNamed(name, near: near);
+        constructor = app.constructorOf(name, null, near: near);
+      }
     } else if (target is SuperExpression) {
       String? parent = call
           .thisOrAncestorOfType<ClassDeclaration>()
@@ -218,16 +259,30 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
           ?.superclass
           .name
           .lexeme;
-      if (parent != null) method = app.methodOf(parent, name);
+      if (parent != null) method = app.methodOf(parent, name, near: near);
     } else if (target is SimpleIdentifier) {
-      method = app.methodOf(target.name, name);
+      method = app.methodOf(target.name, name, near: near);
+      constructor = app.constructorOf(target.name, name, near: near);
     }
-    FunctionBody? body = method?.body ?? function?.functionExpression.body;
-    if (body == null) return;
+    FunctionExpression? code = function?.functionExpression;
+    FunctionBody? body = method?.body ?? code?.body ?? constructor?.body;
+    if (body == null) return false;
+    return _read(
+      arguments,
+      method?.parameters ?? code?.parameters ?? constructor?.parameters,
+      body,
+      constructor?.initializers ?? const <AstNode>[],
+    );
+  }
+
+  bool _read(
+    List<Argument> arguments,
+    FormalParameterList? list,
+    FunctionBody body,
+    Iterable<AstNode> initializers,
+  ) {
     List<FormalParameter> parameters =
-        (method?.parameters ?? function?.functionExpression.parameters)
-            ?.parameters ??
-        const <FormalParameter>[];
+        list?.parameters ?? const <FormalParameter>[];
     Set<String> requests = <String>{};
     Set<String> inputs = <String>{};
     for (int i = 0; i < arguments.length; i++) {
@@ -241,14 +296,23 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
       if (_isRequest(argument)) requests.add(name);
       if (_isInput(argument)) inputs.add(name);
     }
-    if (requests.isEmpty && inputs.isEmpty || !_seen.add(body)) return;
+    if (requests.isEmpty && inputs.isEmpty) return false;
+    bool? before = _seen[body];
+    if (before != null) return before;
+    _seen[body] = false;
     Set<String> oldRequests = _requests;
     Set<String> oldInputs = _inputs;
     _requests = requests;
     _inputs = inputs;
+    for (AstNode initializer in initializers) {
+      initializer.accept(this);
+    }
     body.accept(this);
+    bool gives = DartSource.returnsOf(body).any(_isInput);
+    _seen[body] = gives;
     _requests = oldRequests;
     _inputs = oldInputs;
+    return gives;
   }
 
   @override
