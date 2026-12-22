@@ -423,13 +423,24 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
   Set<String> _fieldsOf(ConstructorDeclaration constructor) {
     ClassDeclaration? type = constructor
         .thisOrAncestorOfType<ClassDeclaration>();
+    // nothing calls these methods here, so what they read or validate does
+    // not count
+    AstNode? oldRead = read;
+    int oldReads = _reads;
+    bool oldValidates = validates;
+    Map<FunctionBody, _Helper> oldSeen = Map<FunctionBody, _Helper>.of(_seen);
     for (ClassMember member in type?.body.members ?? const <ClassMember>[]) {
       if (member is MethodDeclaration &&
-          !member.isStatic &&
           DartSource.returnsOf(member.body).any(_isInput)) {
         _addInput(member.name.lexeme);
       }
     }
+    read = oldRead;
+    _reads = oldReads;
+    validates = oldValidates;
+    _seen
+      ..clear()
+      ..addAll(oldSeen);
     return _inputs;
   }
 

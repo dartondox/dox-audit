@@ -919,7 +919,11 @@ void main() {
         "q.whereRaw([...conds(p)].join(' and '));",
         "final l = [p]; q.whereRaw(x ? l.first : l.join(' and '));",
         "q.whereRaw(p.reduce((a, b) => '\$a and \$b'));",
-        "var w = ''; {p: 1}.forEach((k, v) { w += '\$k = 1'; }); q.whereRaw(w);",
+        'q.whereRaw(p.reduce(both));',
+        "q.whereRaw(p.fold('', (a, b) => both(a, b)));",
+        "q.whereRaw(p.fold('', (a, b) { a += '\$b = 1'; return a; }));",
+        "q.whereRaw(p.fold(StringBuffer(), (a, b) { a.write(' and \$b'); return a; }).toString());",
+        "var w = ''; final m = {p: 1}; m.forEach((k, v) { w += '\$k = 1'; }); q.whereRaw(w);",
         "var w = ''; p.forEach((k) { w += '\$k = 1'; }); q.whereRaw(w);",
         "for (final s in ['a = \$p']) { q.whereRaw(s); }",
         "q.whereRaw(p.map((x) => x).join(' and '));",
@@ -989,6 +993,15 @@ void main() {
       ]) {
         expect(count(code), 1, reason: code);
       }
+    });
+
+    test('a method of the object counts only when something calls it', () {
+      const String more =
+          'check(d) { s.parse(d); return d; } class F { '
+          'F(DoxRequest q) : data = q.all(); final Map data; '
+          'validated() => check(data); Map get safe => check(data); }';
+      expect(count('var f = F(r); save(f.data);', more), 1);
+      expect(count('var f = F(r); check(f.data);', more), 0);
     });
 
     test('the kind of the body is not input', () {
@@ -1310,6 +1323,7 @@ void main() {
       expect(code, 0);
       expect(out, contains('"unchecked":["POST /a"]'));
       expect(err, contains('could not check POST /a'));
+      expect(err, contains('run `dox build_runner:build`'));
 
       File('lib/a.dart')
         ..createSync(recursive: true)
@@ -1438,7 +1452,9 @@ void main() {
       };
       File('lib/a.dart')
         ..createSync(recursive: true)
-        ..writeAsStringSync('class AController { int n = 0; store(r) {} }');
+        ..writeAsStringSync(
+          'class AController { int n = 0; store(r) {} static id() {} }',
+        );
       // the route is a real closure, so the build has nothing to write
       expect((await run(json)).$1, 0);
       for (String code in <String>[
@@ -1459,6 +1475,7 @@ void main() {
         "Route.group('/a', AController().store);",
         "Route.websocket('/a', AController().store);",
         "Route.post('/a', Hook.store);",
+        "Route.post('/a', (r) => r.id);",
         "Route.post('/a', store);",
       ]) {
         File('lib/b.dart').writeAsStringSync('f() { $code }');

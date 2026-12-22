@@ -303,6 +303,7 @@ class _ControllerVisitor extends RecursiveAstVisitor<void> {
         if (type != null && item.namePart.typeName.lexeme != type) continue;
         for (ClassMember member in item.body.members) {
           if (member is MethodDeclaration &&
+              !member.isStatic &&
               !member.isGetter &&
               (name == null || member.name.lexeme == name)) {
             return true;

@@ -371,14 +371,17 @@ class _SqlText {
         !const <String>{'map', 'expand', 'reduce', 'fold'}.contains(name)) {
       return false;
     }
+    // These make one text from the list. The function can also build the text
+    // in a buffer or call a helper, so each result counts as a part.
+    bool isText = name == 'reduce' || name == 'fold';
     Argument? last = call.argumentList.arguments.lastOrNull;
     if (last is! FunctionExpression) {
-      if (last is Expression) _addItem(last, isPart);
+      if (last is Expression) _addItem(last, isPart || isText);
       return true;
     }
     if (name == 'fold') {
       Argument start = call.argumentList.arguments.first;
-      if (start is Expression) _addItem(start, isPart);
+      if (start is Expression) _addPart(start);
     }
     for (FormalParameter parameter
         in last.parameters?.parameters ?? const <FormalParameter>[]) {
@@ -390,7 +393,7 @@ class _SqlText {
       }
     }
     for (Expression value in DartSource.returnsOf(last.body)) {
-      _addItem(value, isPart);
+      _addItem(value, isPart || isText);
     }
     return true;
   }

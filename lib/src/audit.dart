@@ -90,7 +90,9 @@ class Audit {
         if (_ignoresRoute('body-validation', route.label)) continue;
         unknown[route.label] =
             'body-validation could not check ${route.label}: the code of '
-            '${route.handler} was not found.';
+            '${route.handler} was not found.'
+            '${_isBuilt ? '' : ' If it is a method of a controller, run '
+                      '`dox build_runner:build`.'}';
       }
     }
   }
@@ -221,14 +223,17 @@ class Audit {
     // Without this file, `dox describe` does not know the controllers, or
     // says that their routes are closures. An app with no route to a
     // controller never gets the file.
-    if (!File('lib/generated/openapi.g.dart').existsSync() &&
-        app.routesController) {
+    if (!_isBuilt && app.routesController) {
       throw const AuditException(
         'There is no lib/generated/openapi.g.dart, so the audit did not run. '
         'Run `dox build_runner:build` and correct its errors.',
       );
     }
     return app;
+  }
+
+  static bool get _isBuilt {
+    return File('lib/generated/openapi.g.dart').existsSync();
   }
 
   /// `dox describe` also says stale after a change of the audit config,
