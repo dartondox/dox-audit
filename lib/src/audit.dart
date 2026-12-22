@@ -218,25 +218,17 @@ class Audit {
         'run. Run `dox build_runner:build` first.',
       );
     }
-    // without this file, `dox describe` does not know the controllers, or
-    // says that their routes are closures
-    if ((app.unknownHandlers.isNotEmpty || _hidesController(app)) &&
-        !File('lib/generated/openapi.g.dart').existsSync()) {
+    // Without this file, `dox describe` does not know the controllers, or
+    // says that their routes are closures. An app with no route to a
+    // controller never gets the file.
+    if (!File('lib/generated/openapi.g.dart').existsSync() &&
+        app.routesController) {
       throw const AuditException(
         'There is no lib/generated/openapi.g.dart, so the audit did not run. '
         'Run `dox build_runner:build` and correct its errors.',
       );
     }
     return app;
-  }
-
-  static bool _hidesController(AuditApp app) {
-    for (AuditRoute route in app.routes) {
-      if (route.isWrite && route.handler == 'Closure') {
-        return app.routesController;
-      }
-    }
-    return false;
   }
 
   /// `dox describe` also says stale after a change of the audit config,

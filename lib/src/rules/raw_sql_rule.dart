@@ -352,7 +352,9 @@ class _SqlText {
       case ForElement():
         _addElement(item.body, isPart);
       case SpreadElement():
-        add(item.expression, isPart: isPart);
+        // `_isJoined` stays on for the items of the other list, and a
+        // list that is not known counts as a part
+        add(item.expression, isPart: isPart || _isJoined);
       default:
         _addValue();
     }
@@ -369,16 +371,14 @@ class _SqlText {
         !const <String>{'map', 'expand', 'reduce', 'fold'}.contains(name)) {
       return false;
     }
-    // these make one text from the list
-    bool isText = name == 'reduce' || name == 'fold';
     Argument? last = call.argumentList.arguments.lastOrNull;
     if (last is! FunctionExpression) {
-      if (last is Expression) _addItem(last, isPart || isText);
+      if (last is Expression) _addItem(last, isPart);
       return true;
     }
     if (name == 'fold') {
       Argument start = call.argumentList.arguments.first;
-      if (start is Expression) _addPart(start);
+      if (start is Expression) _addItem(start, isPart);
     }
     for (FormalParameter parameter
         in last.parameters?.parameters ?? const <FormalParameter>[]) {
@@ -390,7 +390,7 @@ class _SqlText {
       }
     }
     for (Expression value in DartSource.returnsOf(last.body)) {
-      _addItem(value, isPart || isText);
+      _addItem(value, isPart);
     }
     return true;
   }
@@ -528,6 +528,18 @@ class _SqlText {
     return null;
   }
 
+  /// The list of `names.forEach((name) => ...)`. A map has two parameters.
+  static Expression? _forEachList(FormalParameter? parameter) {
+    AstNode? list = parameter?.parent;
+    AstNode? call = list?.parent?.parent?.parent;
+    return list is FormalParameterList &&
+            list.parameters.length == 1 &&
+            call is MethodInvocation &&
+            call.methodName.name == 'forEach'
+        ? call.realTarget
+        : null;
+  }
+
   /// Reads the variable [name] at the place [at], or the field for
   /// `this.name`.
   void _addVariable(Expression at, String name, bool isPart) {
@@ -542,7 +554,7 @@ class _SqlText {
     // the same variable can be the whole text and a part of it
     Object place = parameter ?? function ?? at.root;
     if (!_seen.add((name, place, isField, isPart, _isJoined))) return;
-    Expression? list = _lists[parameter];
+    Expression? list = _lists[parameter] ?? _forEachList(parameter);
     if (list != null) return add(list, isPart: isPart);
     _ValueVisitor values = _ValueVisitor(name, at);
     function?.accept(values);

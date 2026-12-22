@@ -884,6 +884,16 @@ void main() {
       );
     });
 
+    test('reads a list field as a whole and as parts', () {
+      expect(
+        inClass(
+          'final List l = [build()]; '
+          "f(q, x) { q.whereRaw(x ? l.first : l.join(' or ')); }",
+        ),
+        hasLength(1),
+      );
+    });
+
     test('accepts a list of whole statements', () {
       for (String code in <String>[
         'for (final s in [buildA(), buildB()]) { q.rawQuery(s); }',
@@ -892,6 +902,8 @@ void main() {
         'final l = <String>[]; l.add(buildA()); q.rawQuery(l.last);',
         'final l = files.map((f) => f.read()).toList(); for (final s in l) { q.rawQuery(s); }',
         "final l = file.readAsLinesSync(); q.rawQuery(l.join(' '));",
+        "const c = ['a', 'b']; q.selectRaw(['id', ...c].join(', '));",
+        "var w = ''; ['a', 'b'].forEach((k) { w += '\$k = 1'; }); q.whereRaw(w);",
       ]) {
         expect(sql(code), isEmpty, reason: code);
       }
@@ -902,6 +914,13 @@ void main() {
         "final l = ['a = 1', p]; q.whereRaw(l.join(' and '));",
         "final l = []; l.add(p); q.whereRaw(l.join(' and '));",
         "q.whereRaw([...['a', p]].join(' and '));",
+        "q.selectRaw(['id', ...p].join(', '));",
+        "final c = ['id', if (x) ...p.keys]; q.selectRaw(c.join(', '));",
+        "q.whereRaw([...conds(p)].join(' and '));",
+        "final l = [p]; q.whereRaw(x ? l.first : l.join(' and '));",
+        "q.whereRaw(p.reduce((a, b) => '\$a and \$b'));",
+        "var w = ''; {p: 1}.forEach((k, v) { w += '\$k = 1'; }); q.whereRaw(w);",
+        "var w = ''; p.forEach((k) { w += '\$k = 1'; }); q.whereRaw(w);",
         "for (final s in ['a = \$p']) { q.whereRaw(s); }",
         "q.whereRaw(p.map((x) => x).join(' and '));",
         "q.orderByRaw('\${['id'].firstWhere((x) => x == p, orElse: () => p)} desc');",
@@ -929,7 +948,8 @@ void main() {
         'class SaveForm { SaveForm(DoxRequest q) : data = q.all(), '
         "id = q.input('id'); SaveForm._(this.data); "
         'factory SaveForm.of(DoxRequest q) => SaveForm._(q.all()); '
-        'final Map data; final String id; Map get map => data; }';
+        'final Map data; final String id; Map get map => data; '
+        'toMap() => data; }';
     int count(String code, [String more = '']) {
       return only(
         const BodyValidationRule(),
@@ -955,6 +975,8 @@ void main() {
         's.parse(new SaveForm(r).map);',
         'var f = SaveForm.of(r); s.parse(f.data);',
         'var f = SaveForm(r); check(f);',
+        'var f = SaveForm(r); s.parse(f.toMap());',
+        "s.parse({'t': r.input('t')});",
       ]) {
         expect(count(code, 'check(x) { s.parse(x.data); }'), 0, reason: code);
       }
@@ -962,6 +984,8 @@ void main() {
         'var f = SaveForm(r); g(f.data);',
         // this converts one field
         'var f = SaveForm(r); int.parse(f.id);',
+        // this reads a text
+        'var f = SaveForm(r); f.parse();',
       ]) {
         expect(count(code), 1, reason: code);
       }
@@ -975,6 +999,13 @@ void main() {
 
     test('a helper that is called again gives the same answer', () {
       expect(count('g(all(r)); s.parse(all(r));', 'all(q) => q.all();'), 0);
+      expect(
+        count(
+          'all(r); var f = F(r); f.validate();',
+          'all(q) => q.all(); class F { F(DoxRequest q) { all(q); } }',
+        ),
+        0,
+      );
     });
 
     test('a deep nest of calls is fast', () {
@@ -1272,14 +1303,21 @@ void main() {
         ],
         'models': <Object?>[],
       };
-      expect((await run(json)).$1, 2);
-      File('lib/generated/openapi.g.dart').createSync(recursive: true);
+      // the route can be a function, and then the build writes no file
       var (int code, String out, String err) = await run(json, <String>[
         '--json',
       ]);
       expect(code, 0);
       expect(out, contains('"unchecked":["POST /a"]'));
       expect(err, contains('could not check POST /a'));
+
+      File('lib/a.dart')
+        ..createSync(recursive: true)
+        ..writeAsStringSync(
+          'class AController { store(r) {} } '
+          "f(a) { Route.post('/a', a.store); }",
+        );
+      expect((await run(json)).$1, 2);
     });
 
     test('says which routes can answer a write', () async {
@@ -1417,10 +1455,21 @@ void main() {
         "Route.post('/a', (r) => AController().store(r));",
         "Route.post('/a', (r) => AController().n);",
         "Route.post('/a', handlers.save);",
+        // dox_builder does not read these
+        "Route.group('/a', AController().store);",
+        "Route.websocket('/a', AController().store);",
+        "Route.post('/a', Hook.store);",
+        "Route.post('/a', store);",
       ]) {
         File('lib/b.dart').writeAsStringSync('f() { $code }');
         expect((await run(json)).$1, 0, reason: code);
       }
+      File('lib/b.dart').writeAsStringSync(
+        "import 'a.dart' as hooks; f() { Route.post('/a', hooks.store); }",
+      );
+      expect((await run(json)).$1, 0);
+      File('lib/b.dart').writeAsStringSync('@DoxController() class B {}');
+      expect((await run(json)).$1, 2);
       File('lib/b.dart').writeAsStringSync(
         "f() { Route.post('/a', (AController c) => c.store); }",
       );

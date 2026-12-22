@@ -135,6 +135,8 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
       NamedArgument() => _isInput(node.argumentExpression),
       SpreadElement() => _isInput(node.expression),
       SetOrMapLiteral() => node.elements.any(_isInput),
+      // `{'title': req.input('title')}` is for a schema, not one value
+      MapLiteralEntry() => _isInput(node.value) || _isField(node.value),
       ParenthesizedExpression() => _isInput(node.expression),
       AsExpression() => _isInput(node.expression),
       AwaitExpression() => _isInput(node.expression),
@@ -155,11 +157,18 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
                   'only',
                   'except',
                 }.contains(node.methodName.name) ||
-            _isInput(node.realTarget) && _isContent(node.methodName.name) ||
+            _isPartOf(node.realTarget, node.methodName.name) ||
             (_follow(node, node.realTarget)?.gives ?? false),
       InstanceCreationExpression() => _create(node)?.gives ?? false,
       _ => false,
     };
+  }
+
+  /// true for `req.input('a')`
+  bool _isField(Expression value) {
+    return value is MethodInvocation &&
+        _isRequest(value.realTarget) &&
+        _readers.contains(value.methodName.name);
   }
 
   /// true when the field [name] of [target] has all the input
@@ -240,7 +249,9 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
     // `Decimal.parse(req.input('a'))` only converts one field
     if (_validators.contains(name) &&
         (_isRequest(target) ||
-            _isInput(target) ||
+            _isInput(target) &&
+                // `Csv(req).parse()` reads the text, it does not validate
+                (name.startsWith('validate') || _formOf(target) == null) ||
             _argumentsOf(target).any(_isInput) ||
             node.argumentList.arguments.any(_isInput))) {
       validates = true;
@@ -408,13 +419,13 @@ class _InputVisitor extends RecursiveAstVisitor<void> {
     return helper;
   }
 
-  /// The fields and getters with all the input, after [constructor] ran.
+  /// The fields, getters and methods with all the input, after [constructor] ran.
   Set<String> _fieldsOf(ConstructorDeclaration constructor) {
     ClassDeclaration? type = constructor
         .thisOrAncestorOfType<ClassDeclaration>();
     for (ClassMember member in type?.body.members ?? const <ClassMember>[]) {
       if (member is MethodDeclaration &&
-          member.isGetter &&
+          !member.isStatic &&
           DartSource.returnsOf(member.body).any(_isInput)) {
         _addInput(member.name.lexeme);
       }

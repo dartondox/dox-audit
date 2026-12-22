@@ -227,6 +227,16 @@ class _ControllerVisitor extends RecursiveAstVisitor<void> {
   final AuditApp app;
   bool found = false;
 
+  /// the methods of `Route` that dox_builder reads
+  static const Set<String> _verbs = <String>{
+    'get',
+    'post',
+    'put',
+    'patch',
+    'delete',
+    'options',
+  };
+
   @override
   void visitAnnotation(Annotation node) {
     if (node.name.name == 'DoxController') found = true;
@@ -252,6 +262,7 @@ class _ControllerVisitor extends RecursiveAstVisitor<void> {
       if (_hasMethod(name, null)) found = true;
       return;
     }
+    if (!_verbs.contains(node.methodName.name)) return;
     if (handler is ListLiteral) {
       CollectionElement? last = handler.elements.lastOrNull;
       if (last is! Expression) return;
@@ -263,11 +274,25 @@ class _ControllerVisitor extends RecursiveAstVisitor<void> {
       handler = body.expression.unParenthesized;
     }
     String? method = switch (handler) {
+      // `Hook.handle` is static, and `hooks.handle` can be a function
+      PrefixedIdentifier(:SimpleIdentifier prefix)
+          when RegExp(r'^_*[A-Z]').hasMatch(prefix.name) ||
+              _isImportPrefix(prefix) =>
+        null,
       PrefixedIdentifier() => handler.identifier.name,
       PropertyAccess() => handler.propertyName.name,
       _ => null,
     };
     if (method != null && _hasMethod(null, method)) found = true;
+  }
+
+  static bool _isImportPrefix(SimpleIdentifier name) {
+    for (ImportDirective directive
+        in (name.root as CompilationUnit).directives
+            .whereType<ImportDirective>()) {
+      if (directive.prefix?.name == name.name) return true;
+    }
+    return false;
   }
 
   /// True when the class [type], or any class for null, has the method
@@ -278,7 +303,6 @@ class _ControllerVisitor extends RecursiveAstVisitor<void> {
         if (type != null && item.namePart.typeName.lexeme != type) continue;
         for (ClassMember member in item.body.members) {
           if (member is MethodDeclaration &&
-              !member.isStatic &&
               !member.isGetter &&
               (name == null || member.name.lexeme == name)) {
             return true;
