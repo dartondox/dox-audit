@@ -1,3 +1,7 @@
+## Unreleased
+
+- Fix: `dox audit` failed when no `dox` executable was on PATH, for example with `dart pub global run`. It now uses the CLI that started it. This needs a new `dox` CLI. With an older CLI, `dox` must be on PATH.
+
 ## 0.0.1
 
 - First version. `dox audit` finds five types of security problem in a Dox app:

@@ -26,10 +26,11 @@ class AuditException implements Exception {
 class Audit {
   Audit({
     this.config = const AuditConfig(),
-    this.describe = const <String>['dox', 'describe'],
+    List<String>? describe,
     StringSink? out,
     StringSink? err,
-  }) : _out = out ?? stdout,
+  }) : describe = describe ?? describeCommand(Platform.environment),
+       _out = out ?? stdout,
        _err = err ?? stderr;
 
   final AuditConfig config;
@@ -38,6 +39,21 @@ class Audit {
   final List<String> describe;
   final StringSink _out;
   final StringSink _err;
+
+  /// The `dox describe` command. The dox CLI that runs a package command
+  /// puts its own start command in `DOX_CLI`, as a JSON list. So `dox`
+  /// does not have to be on PATH. Without it, `dox` comes from PATH.
+  static List<String> describeCommand(Map<String, String> environment) {
+    try {
+      Object? cli = jsonDecode(environment['DOX_CLI'] ?? '');
+      if (cli is List && cli.isNotEmpty) {
+        return <String>[...cli.cast<String>(), 'describe'];
+      }
+    } on FormatException {
+      // no usable value
+    }
+    return const <String>['dox', 'describe'];
+  }
 
   /// Audits the app in the current folder and prints the findings.
   ///
@@ -188,8 +204,9 @@ class Audit {
       result = await Process.run(
         describe.first,
         describe.sublist(1),
-        // `dox` is a .bat file on Windows
-        runInShell: Platform.isWindows,
+        // `dox` is a .bat file on Windows. A full path needs no shell,
+        // and the shell breaks a path with a space.
+        runInShell: Platform.isWindows && describe.first == 'dox',
         stdoutEncoding: utf8,
         stderrEncoding: utf8,
       );
