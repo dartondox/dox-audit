@@ -1334,6 +1334,30 @@ void main() {
       expect((await run(json)).$1, 2);
     });
 
+    test('a static folder is not a finding', () async {
+      // `dox describe` gives a `Route.staticFiles` folder the method STATIC
+      var (int code, String out, String err) = await run(
+        <String, Object?>{
+          'routes': <Object?>[
+            <String, Object?>{
+              'method': 'STATIC',
+              'path': '/',
+              'name': null,
+              'handler': 'public',
+              'middleware': <String>[],
+            },
+          ],
+          'models': <Object?>[],
+        },
+        <String>['--json'],
+      );
+      expect(code, 0);
+      Map<String, dynamic> json = jsonDecode(out) as Map<String, dynamic>;
+      expect(json['findings'], isEmpty);
+      expect(json['unchecked'], anyOf(isNull, isEmpty));
+      expect(err, isEmpty);
+    });
+
     test('says which routes can answer a write', () async {
       Map<String, Object?> json = <String, Object?>{
         'routes': <Object?>[
@@ -1378,6 +1402,49 @@ void main() {
       expect((await run(json)).$1, 0);
       write('lib/a.dart', const Duration(hours: 1));
       expect((await run(json)).$1, 2);
+    });
+
+    test(
+      'runs describe with the CLI that started it, with no dox on PATH',
+      () async {
+        File('fake.dart').writeAsStringSync(
+          "main() => print('{\"routes\":[],\"models\":[]}');",
+        );
+        File('run.dart').writeAsStringSync(
+          "import 'dart:io';\n"
+          "import 'package:dox_audit/dox_audit.dart';\n"
+          'main() async => exitCode = await Audit().run(<String>[]);\n',
+        );
+        // no folder on PATH, so there is no `dox`
+        ProcessResult got = await Process.run(
+          Platform.resolvedExecutable,
+          <String>[
+            '--packages=${before.path}/.dart_tool/package_config.json',
+            'run.dart',
+          ],
+          environment: <String, String>{
+            'PATH': folder.path,
+            'DOX_CLI': jsonEncode(<String>[
+              Platform.resolvedExecutable,
+              'fake.dart',
+            ]),
+          },
+        );
+        // `describe` goes to fake.dart as an argument, which it ignores
+        expect(got.exitCode, 0, reason: '${got.stdout}${got.stderr}');
+        expect('${got.stdout}', contains('No problems found.'));
+      },
+    );
+
+    test('uses `dox` from PATH when no CLI is named', () {
+      List<String> dox = <String>['dox', 'describe'];
+      expect(Audit.describeCommand(<String, String>{}), dox);
+      expect(Audit.describeCommand(<String, String>{'DOX_CLI': 'x'}), dox);
+      expect(Audit.describeCommand(<String, String>{'DOX_CLI': '[]'}), dox);
+      expect(
+        Audit.describeCommand(<String, String>{'DOX_CLI': '["a","b"]'}),
+        <String>['a', 'b', 'describe'],
+      );
     });
 
     test('the command gives the exit code of the script', () async {
