@@ -1334,6 +1334,30 @@ void main() {
       expect((await run(json)).$1, 2);
     });
 
+    test('a static folder is not a finding', () async {
+      // `dox describe` gives a `Route.staticFiles` folder the method STATIC
+      var (int code, String out, String err) = await run(
+        <String, Object?>{
+          'routes': <Object?>[
+            <String, Object?>{
+              'method': 'STATIC',
+              'path': '/',
+              'name': null,
+              'handler': 'public',
+              'middleware': <String>[],
+            },
+          ],
+          'models': <Object?>[],
+        },
+        <String>['--json'],
+      );
+      expect(code, 0);
+      Map<String, dynamic> json = jsonDecode(out) as Map<String, dynamic>;
+      expect(json['findings'], isEmpty);
+      expect(json['unchecked'], anyOf(isNull, isEmpty));
+      expect(err, isEmpty);
+    });
+
     test('says which routes can answer a write', () async {
       Map<String, Object?> json = <String, Object?>{
         'routes': <Object?>[
