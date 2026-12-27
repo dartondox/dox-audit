@@ -1,6 +1,6 @@
 name: dox_audit
 description: Security checks for Dox apps. Finds write routes with no auth, secrets in JSON, input with no validation, unsafe SQL and open CORS.
-version: 0.0.1
+version: 0.1.0-dev.1
 repository: https://github.com/dartondox/dox-audit
 homepage: https://dartondox.dev
 
