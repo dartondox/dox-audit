@@ -4,7 +4,7 @@
 
 ## Install
 
-`dox_audit` uses `dox describe`. It needs `dox_core` and `dox_builder` 3.3.0 or later, and a `dox` CLI that has `dox describe`.
+`dox_audit` uses `dox describe`. It needs `dox_core` and `dox_builder` 3.3.0 or later, and the `dox` CLI 3.3.0 or later.
 
 ```bash
 dox add audit
